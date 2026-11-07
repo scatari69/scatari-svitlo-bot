@@ -1,0 +1,6 @@
+aiogram==3.31.0
+aiohttp==3.14.5
+asyncpg==0.32.0
+matplotlib==3.11.2
+cryptography==50.0.2
+pysnmp==7.1.31

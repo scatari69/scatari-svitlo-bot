@@ -1,0 +1,395 @@
+import os
+import unittest
+
+from svitlo_bot import db
+
+
+@unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "TEST_DATABASE_URL is not set")
+class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_migrations_and_owner_isolation(self):
+        dsn = os.environ["TEST_DATABASE_URL"]
+        pool = await db.connect(dsn)
+        try:
+            await db.add_location(pool, 100001, "Тестова квартира")
+            row = (await db.list_locations(pool, 100001))[-1]
+            self.assertTrue(await db.set_schedule(pool, 100001, row["id"], 1, "kyiv", "1.1"))
+            self.assertFalse(await db.set_schedule(pool, 100002, row["id"], 2, "other", "2.1"))
+            self.assertIsNone(await db.get_location(pool, 100002, row["id"]))
+            self.assertFalse(await db.rename_location(pool, 100002, row['id'], 'Чужа назва'))
+            self.assertTrue(await db.rename_location(pool, 100001, row['id'], 'Нова назва'))
+            location_id = row["id"]
+        finally:
+            await pool.close()
+        pool = await db.connect(dsn)
+        try:
+            row = await db.get_location(pool, 100001, location_id)
+            self.assertEqual((row["name"], row["schedule_source"], row["region"], row["queue"]),
+                             ("Нова назва", 1, "kyiv", "1.1"))
+            self.assertEqual(await pool.fetchval("SELECT count(*) FROM schema_migrations"), 12)
+        finally:
+            await pool.execute("DELETE FROM locations WHERE id=$1 AND owner_id=$2", location_id, 100001)
+            await pool.close()
+
+    async def test_observations_deduplicate_and_sort_late_events(self):
+        from datetime import datetime, timedelta, timezone
+        from svitlo_bot.monitoring import intervals_from_observations
+        from svitlo_bot.statistics import calculate
+
+        pool = await db.connect(os.environ["TEST_DATABASE_URL"])
+        location_id = None
+        try:
+            await db.add_location(pool, 100001, "Тест подій")
+            location_id = (await db.list_locations(pool, 100001))[-1]["id"]
+            start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            hour = timedelta(hours=1)
+            async def insert(key, state, when):
+                return await db.record_observation(pool, 100001, location_id, key, "homeassistant", state, state, when, when + hour)
+            self.assertTrue(await insert("late", "OFF", start + hour))
+            self.assertTrue(await insert("first", "ON", start))
+            self.assertFalse(await insert("first", "ON", start))
+            self.assertFalse(await db.record_observation(pool, 100002, location_id, "foreign", "snmp", "1", "ON", start + 2*hour, start + 3*hour))
+            rows = await db.observation_history(pool, 100001, location_id, start, start + 3*hour)
+            result = calculate(intervals_from_observations(rows), start, start + 3*hour)
+            self.assertEqual((result.on, result.off, result.unknown, result.outages), (hour, hour, hour, 1))
+            # The observation before the requested period determines a transition at its boundary.
+            boundary_rows = await db.observation_history(pool, 100001, location_id, start + hour, start + 3*hour)
+            boundary = calculate(intervals_from_observations(boundary_rows), start + hour, start + 3*hour)
+            self.assertEqual((boundary.off, boundary.unknown, boundary.outages), (hour, hour, 1))
+            self.assertFalse(await db.observation_history(pool, 100002, location_id, start, start + 3*hour))
+        finally:
+            if location_id is not None:
+                await pool.execute("DELETE FROM locations WHERE id=$1 AND owner_id=$2", location_id, 100001)
+            await pool.close()
+
+    async def test_approval_and_notification_delivery(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+        from svitlo_bot.notifications import deliver_one
+
+        pool = await db.connect(os.environ["TEST_DATABASE_URL"])
+        location_id = None
+        owner = 100003
+        chat = -10012345
+        try:
+            self.assertFalse(await db.request_access(pool, owner, "test"))
+            self.assertTrue(await db.set_approval(pool, owner, True))
+            await db.add_location(pool, owner, "Тест сповіщень")
+            location_id = (await db.list_locations(pool, owner))[-1]["id"]
+            await db.add_recipient(pool, location_id, chat)
+            now = datetime.now(timezone.utc)
+            await db.record_observation(pool, owner, location_id, "one", "homeassistant", "grid", "ON", now, now + timedelta(minutes=3))
+            await db.record_observation(pool, owner, location_id, "two", "homeassistant", "not_connected", "OFF", now + timedelta(seconds=1), now + timedelta(minutes=3))
+            rows = await pool.fetch("SELECT chat_id, text FROM notification_queue WHERE location_id=$1 ORDER BY chat_id", location_id)
+            self.assertEqual({r['chat_id'] for r in rows}, {owner, chat})
+            self.assertTrue(all("зникло" in r['text'] for r in rows))
+            bot = AsyncMock()
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertEqual(bot.send_message.await_count, 2)
+            await db.record_observation(pool, owner, location_id, "three", "homeassistant", "grid", "ON", now + timedelta(seconds=2), now + timedelta(minutes=3))
+            await db.remove_recipient(pool, location_id, chat)
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertEqual(bot.send_message.await_count, 3)
+            await db.set_approval(pool, owner, False)
+            await db.record_observation(pool, owner, location_id, "four", "homeassistant", "not_connected", "OFF", now + timedelta(seconds=3), now + timedelta(minutes=3))
+            self.assertEqual(await pool.fetchval("SELECT count(*) FROM notification_queue WHERE location_id=$1", location_id), 4)
+        finally:
+            if location_id is not None:
+                await pool.execute("DELETE FROM locations WHERE id=$1 AND owner_id=$2", location_id, owner)
+            await pool.execute("DELETE FROM users WHERE id=$1", owner)
+            await pool.close()
+
+    async def test_monitoring_configuration_is_per_owner_and_encrypted(self):
+        from cryptography.fernet import Fernet
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        location_id = None
+        owner = 100004
+        try:
+            await db.request_access(pool, owner, 'owner')
+            await db.set_approval(pool, owner, True)
+            await db.add_location(pool, owner, 'Об’єкт')
+            location_id = (await db.list_locations(pool, owner))[-1]['id']
+            cipher = Fernet(Fernet.generate_key())
+            encrypted = cipher.encrypt(b'secret-token')
+            self.assertFalse(await db.set_monitoring_source(pool, owner + 1, location_id, 'zabbix', {'url': 'https://test.invalid'}, encrypted))
+            self.assertTrue(await db.set_monitoring_source(pool, owner, location_id, 'zabbix', {'url': 'https://test.invalid'}, encrypted))
+            row = (await db.active_monitoring_sources(pool))[-1]
+            self.assertNotIn(b'secret-token', bytes(row['secret']))
+            self.assertEqual(cipher.decrypt(bytes(row['secret'])), b'secret-token')
+            self.assertEqual(row['revision'], 1)
+            await db.set_monitoring_source(pool, owner, location_id, 'zabbix', {'url': 'https://test.invalid'}, encrypted)
+            self.assertEqual((await db.active_monitoring_sources(pool))[-1]['revision'], 2)
+            self.assertFalse(await db.remove_monitoring_source(pool, owner + 1, location_id))
+            await db.set_approval(pool, owner, False)
+            self.assertFalse(any(item['location_id'] == location_id for item in await db.active_monitoring_sources(pool)))
+            self.assertTrue(await db.remove_monitoring_source(pool, owner, location_id))
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1 AND owner_id=$2', location_id, owner)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
+    async def test_actual_notifications_can_be_disabled_per_recipient(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+        from svitlo_bot.notifications import deliver_one
+        from svitlo_bot import diagnostics
+
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, chat, location_id = 100009, -10054321, None
+        try:
+            await db.request_access(pool, owner, 'owner')
+            await db.set_approval(pool, owner, True)
+            await db.add_location(pool, owner, 'Тест')
+            location_id = (await db.list_locations(pool, owner))[-1]['id']
+            await db.add_recipient(pool, location_id, chat)
+            now = datetime.now(timezone.utc)
+            async def observe(key, state, offset):
+                when = now + timedelta(seconds=offset)
+                await db.record_observation(pool, owner, location_id, key, 'snmp', '', state, when, when + timedelta(minutes=2))
+            await observe('first', 'ON', 0)
+            await observe('second', 'OFF', 1)
+            self.assertGreaterEqual((await diagnostics.snapshot(pool))['due'], 2)
+            await db.toggle_actual(pool, location_id, chat)
+            await db.toggle_actual(pool, location_id, chat)
+            bot = AsyncMock()
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertEqual(bot.send_message.await_count, 1)
+            self.assertTrue(await pool.fetchval('SELECT abandoned FROM notification_queue WHERE location_id=$1 AND chat_id=$2', location_id, chat))
+            await db.toggle_actual(pool, location_id, chat)
+            await observe('third', 'ON', 2)
+            self.assertEqual(await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1 AND chat_id=$2', location_id, chat), 1)
+            await db.toggle_actual(pool, location_id, chat)
+            await observe('fourth', 'OFF', 3)
+            self.assertEqual(await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1 AND chat_id=$2', location_id, chat), 2)
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
+    async def test_switch_between_personal_source_types_stops_old_worker(self):
+        import asyncio
+        import json
+        from unittest.mock import patch
+        from cryptography.fernet import Fernet
+        from svitlo_bot import source_manager
+
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner = 100006
+        location_id = None
+        manager = None
+        starts, stops = [], []
+        def worker(kind):
+            async def run(*args, **kwargs):
+                starts.append(kind)
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stops.append(kind)
+            return run
+        async def wait_for(condition):
+            for _ in range(200):
+                if condition():
+                    return
+                await asyncio.sleep(.01)
+            self.fail('source manager did not update')
+        try:
+            await db.request_access(pool, owner, 'owner')
+            await db.set_approval(pool, owner, True)
+            await db.add_location(pool, owner, 'Дім')
+            location_id = (await db.list_locations(pool, owner))[-1]['id']
+            cipher = Fernet(Fernet.generate_key())
+            configs = [
+                ('zabbix', {'url': 'https://example.test', 'host_id': '1', 'mode': 'trigger', 'target_id': '2', 'on_value': '0', 'off_value': '1'}, 'token'),
+                ('homeassistant', {'url': 'https://example.test', 'entity_id': 'sensor.test', 'on_value': 'on', 'off_value': 'off'}, 'token'),
+                ('snmp', {'host': 'router.example', 'index': 3, 'description': 'WAN', 'name': 'eth0'}, json.dumps({'version': '2c', 'community': 'test'})),
+            ]
+            with patch('svitlo_bot.source_manager.zabbix_worker.run', worker('zabbix')), patch('svitlo_bot.source_manager.ha_worker.run', worker('homeassistant')), patch('svitlo_bot.source_manager.snmp_worker.run', worker('snmp')):
+                manager = asyncio.create_task(source_manager.run(pool, None, cipher, [], interval=.01, ha_session=None))
+                for kind, settings, secret in configs:
+                    await db.set_monitoring_source(pool, owner, location_id, kind, settings, cipher.encrypt(secret.encode()))
+                    await wait_for(lambda: kind in starts)
+                self.assertEqual(starts, ['zabbix', 'homeassistant', 'snmp'])
+                self.assertEqual(stops, ['zabbix', 'homeassistant'])
+                await db.remove_monitoring_source(pool, owner, location_id)
+                await wait_for(lambda: 'snmp' in stops)
+                row = await db.latest_observation(pool, owner, location_id)
+                self.assertEqual(row['state'], 'UNKNOWN')
+        finally:
+            if manager is not None:
+                manager.cancel()
+                await asyncio.gather(manager, return_exceptions=True)
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1 AND owner_id=$2', location_id, owner)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
+    async def test_missed_reports_are_queued_once_and_delivered_with_images(self):
+        from datetime import datetime, timezone, timedelta
+        from unittest.mock import AsyncMock
+        from svitlo_bot import report_scheduler
+        from svitlo_bot.notifications import deliver_one
+
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner = 100005
+        location_id = None
+        start = datetime(2026, 1, 1, 7, 59, tzinfo=timezone.utc)
+        end = datetime(2026, 1, 1, 10, 1, tzinfo=timezone.utc)
+        try:
+            await db.request_access(pool, owner, 'owner')
+            await db.set_approval(pool, owner, True)
+            await db.add_location(pool, owner, 'Звіт')
+            location_id = (await db.list_locations(pool, owner))[-1]['id']
+            await pool.execute('UPDATE users SET approved_at=$2 WHERE id=$1', owner, start - timedelta(days=1))
+            await pool.execute('UPDATE recipients SET daily_since=$2, monthly_since=$2, yearly_since=$2 WHERE location_id=$1', location_id, start - timedelta(days=1))
+            await pool.execute("UPDATE scheduler_state SET last_check=$1 WHERE name='reports'", start)
+            self.assertEqual(await report_scheduler.schedule(pool, end), 3)
+            self.assertEqual(await report_scheduler.schedule(pool, end), 0)
+            await pool.execute("UPDATE scheduler_state SET last_check=$1 WHERE name='reports'", start)
+            self.assertEqual(await report_scheduler.schedule(pool, end), 0)
+            bot = AsyncMock()
+            bot.send_photo.side_effect = [OSError('temporary'), None, None, None]
+            self.assertTrue(await deliver_one(pool, bot))
+            first = await pool.fetchrow('SELECT image, text FROM notification_queue WHERE location_id=$1 AND attempts=1', location_id)
+            self.assertTrue(bytes(first['image']).startswith(b'\x89PNG'))
+            self.assertIn('Сформовано:', first['text'])
+            await pool.execute('UPDATE notification_queue SET next_attempt=now() WHERE location_id=$1', location_id)
+            for _ in range(3):
+                self.assertTrue(await deliver_one(pool, bot))
+            self.assertEqual(bot.send_photo.await_count, 4)
+            self.assertIn('Немає даних', bot.send_photo.await_args.kwargs['caption'])
+            self.assertEqual(await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1 AND delivered AND image IS NOT NULL', location_id), 3)
+            self.assertEqual(await pool.fetchval('SELECT image FROM notification_queue WHERE location_id=$1 AND attempts=1', location_id), first['image'])
+            self.assertEqual(await pool.fetchval('SELECT text FROM notification_queue WHERE location_id=$1 AND attempts=1', location_id), first['text'])
+            await db.toggle_report(pool, location_id, owner, 'month')
+            feb_start = datetime(2026, 2, 1, 7, 59, tzinfo=timezone.utc)
+            feb_end = datetime(2026, 2, 1, 9, 1, tzinfo=timezone.utc)
+            await pool.execute("UPDATE scheduler_state SET last_check=$1 WHERE name='reports'", feb_start)
+            self.assertEqual(await report_scheduler.schedule(pool, feb_end), 1)
+            await db.toggle_report(pool, location_id, owner, 'month')
+            await pool.execute("UPDATE scheduler_state SET last_check=$1 WHERE name='reports'", feb_start)
+            self.assertEqual(await report_scheduler.schedule(pool, feb_end), 0)
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1 AND owner_id=$2', location_id, owner)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.execute("UPDATE scheduler_state SET last_check=now() WHERE name='reports'")
+            await pool.close()
+
+    async def test_schedule_changes_cancel_outdated_warnings(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+        from svitlo_bot.schedule_alerts import update_day
+        from svitlo_bot.notifications import deliver_one
+        from svitlo_bot.statistics import KYIV
+
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner = 174100936
+        location_id = None
+        try:
+            await db.add_location(pool, owner, 'Графік')
+            location_id = (await db.list_locations(pool, owner))[-1]['id']
+            await db.set_schedule(pool, owner, location_id, 1, 'kyiv', '1.1')
+            location = await pool.fetchrow('SELECT id,name,schedule_source,region,queue FROM locations WHERE id=$1', location_id)
+            now = datetime.now(timezone.utc)
+            day = now.astimezone(KYIV).date() + timedelta(days=1)
+            slots = {f'{h:02d}:{m:02d}': ('OFF' if 12 <= h < 18 else 'ON') for h in range(24) for m in (0, 30)}
+            result = {'date': day.isoformat(), 'available': True, 'emergency': False, 'slots': slots}
+            await update_day(pool, location, day, result, 'ON', now, now)
+            self.assertEqual(await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1', location_id), 3)
+            await update_day(pool, location, day, result, 'ON', now, now)
+            self.assertEqual(await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1', location_id), 3)
+            slots2 = {key: ('OFF' if 13 <= int(key[:2]) < 18 else 'ON') for key in slots}
+            await update_day(pool, location, day, {**result, 'slots': slots2}, 'ON', now, now)
+            self.assertEqual(await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1 AND abandoned', location_id), 3)
+            self.assertEqual(await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1 AND NOT abandoned', location_id), 3)
+            await pool.execute("UPDATE notification_queue SET abandoned=true WHERE location_id=$1 AND schedule_deadline IS NULL", location_id)
+            warning_id = await pool.fetchval('SELECT id FROM notification_queue WHERE location_id=$1 AND NOT abandoned AND schedule_deadline IS NOT NULL ORDER BY id LIMIT 1', location_id)
+            await pool.execute('UPDATE notification_queue SET next_attempt=now() WHERE id=$1', warning_id)
+            bot = AsyncMock()
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertIn('За графіком', bot.send_message.await_args.args[1])
+            await db.set_schedule(pool, owner, location_id, 1, 'other', '1.1')
+            await pool.execute('UPDATE notification_queue SET next_attempt=now() WHERE location_id=$1 AND NOT delivered AND NOT abandoned', location_id)
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertEqual(bot.send_message.await_count, 1)
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1 AND owner_id=$2', location_id, owner)
+            await pool.close()
+
+    async def test_schedule_warning_preference_and_stale_data(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+        from svitlo_bot.schedule_alerts import update_day
+        from svitlo_bot.notifications import deliver_one
+        from svitlo_bot.statistics import KYIV
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner = 174100936
+        location_id = None
+        try:
+            await db.add_location(pool, owner, 'Тест оповіщення')
+            location_id = (await db.list_locations(pool, owner))[-1]['id']
+            await db.set_schedule(pool, owner, location_id, 1, 'kyiv', '1.1')
+            location = await pool.fetchrow('SELECT id,name,schedule_source,region,queue FROM locations WHERE id=$1', location_id)
+            now = datetime.now(timezone.utc)
+            day = now.astimezone(KYIV).date() + timedelta(days=1)
+            slots = {f'{h:02d}:{m:02d}': ('OFF' if h >= 12 else 'ON') for h in range(24) for m in (0, 30)}
+            schedule = {'date': day.isoformat(), 'available': True, 'emergency': False, 'slots': slots}
+            last_check = now - timedelta(minutes=25)
+            await update_day(pool, location, day, schedule, 'ON', now, now, last_check)
+            self.assertEqual(await pool.fetchval('SELECT checked_at FROM schedule_versions WHERE location_id=$1 AND day=$2', location_id, day), last_check)
+            await db.change_schedule_preference(pool, location_id, owner, '60')
+            await update_day(pool, location, day, schedule, 'ON', now, now)
+            current = await pool.fetchrow('SELECT id,next_attempt,schedule_deadline FROM notification_queue WHERE location_id=$1 AND schedule_recipient_generation=2', location_id)
+            self.assertEqual(current['schedule_deadline'] - current['next_attempt'], timedelta(minutes=60))
+            await pool.execute('UPDATE notification_queue SET abandoned=true WHERE location_id=$1 AND id<>$2', location_id, current['id'])
+            await pool.execute("UPDATE schedule_versions SET checked_at=now()-interval '36 minutes' WHERE location_id=$1", location_id)
+            await pool.execute('UPDATE notification_queue SET next_attempt=now() WHERE id=$1', current['id'])
+            bot = AsyncMock()
+            self.assertTrue(await deliver_one(pool, bot))
+            bot.send_message.assert_not_awaited()
+            self.assertFalse(await pool.fetchval('SELECT abandoned FROM notification_queue WHERE id=$1', current['id']))
+            await db.change_schedule_preference(pool, location_id, owner, 'warnings')
+            await pool.execute('UPDATE notification_queue SET next_attempt=now() WHERE id=$1', current['id'])
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertTrue(await pool.fetchval('SELECT abandoned FROM notification_queue WHERE id=$1', current['id']))
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1 AND owner_id=$2', location_id, owner)
+            await pool.close()
+
+    async def test_statistics_use_local_observations_without_zabbix_archive(self):
+        from datetime import datetime, timedelta, timezone
+        from svitlo_bot.monitoring import power_intervals
+        from svitlo_bot.statistics import calculate
+
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id = 100010, None
+        try:
+            await db.request_access(pool, owner, 'owner')
+            await db.set_approval(pool, owner, True)
+            await db.add_location(pool, owner, 'Дім')
+            location_id = (await db.list_locations(pool, owner))[-1]['id']
+            start = datetime.fromtimestamp(int(datetime.now(timezone.utc).timestamp()) - 300, timezone.utc)
+            await db.record_observation(pool, owner, location_id, 'live', 'zabbix', '2', 'ON', start, start + timedelta(seconds=20))
+            await db.record_observation(pool, owner, location_id, 'lost', 'zabbix', '', 'UNKNOWN', start + timedelta(seconds=20), start + timedelta(seconds=180))
+            queued = await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1', location_id)
+            clock = int(start.timestamp())
+            await pool.execute("INSERT INTO zabbix_item_cursors(location_id,stream_key,host_id,item_id,next_clock) VALUES($1,'stream','1','2',$2)", location_id, clock)
+            await pool.executemany("INSERT INTO zabbix_item_history(location_id,stream_key,clock,ns,value) VALUES($1,'stream',$2,0,$3)",
+                [(location_id, clock + second, value) for second, value in ((10, '2'), (40, '2'), (70, '1'), (100, '1'))])
+            intervals = await power_intervals(pool, owner, location_id, start, start + timedelta(seconds=180))
+            result = calculate(intervals, start, start + timedelta(seconds=180))
+            self.assertEqual((result.on, result.off, result.unknown), (timedelta(seconds=20), timedelta(), timedelta(seconds=160)))
+            self.assertEqual(await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1', location_id), queued)
+            self.assertFalse(await db.latest_zabbix_item_history(pool, owner + 1, location_id))
+            self.assertEqual(len(await db.latest_zabbix_item_history(pool, owner, location_id)), 4)
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()

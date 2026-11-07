@@ -1,0 +1,81 @@
+"""Deliver persisted notifications, retrying temporary Telegram failures."""
+
+import asyncio
+import logging
+from datetime import datetime, timezone
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.types import BufferedInputFile
+
+from . import db, reports
+from .monitoring import power_intervals
+from .statistics import calculate
+
+
+async def deliver_one(pool, bot):
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow("""
+                SELECT q.id, q.chat_id, q.text, q.attempts, q.report_kind, q.report_due, q.image, l.name,
+                       q.schedule_day, q.schedule_revision, q.schedule_deadline,
+                       (CASE WHEN q.schedule_deadline IS NULL THEN r.schedule_updates
+                             ELSE r.schedule_warnings AND r.schedule_generation=q.schedule_recipient_generation END) AS schedule_allowed,
+                       (s.revision=q.schedule_revision AND s.source=l.schedule_source AND s.region=l.region AND s.queue=l.queue) AS schedule_current,
+                       (s.checked_at >= now()-interval '35 minutes') AS schedule_fresh,
+                       (q.schedule_deadline <= now()) AS schedule_expired,
+                       (q.schedule_day < (now() AT TIME ZONE 'Europe/Kyiv')::date) AS schedule_past,
+                       (r.chat_id IS NOT NULL AND (q.chat_id < 0 OR q.chat_id=174100936 OR u.approved=true)) AS allowed,
+                       (r.actual_enabled AND r.actual_generation=q.actual_generation) AS actual_allowed,
+                       (l.owner_id=174100936 OR owner.approved=true) AS owner_allowed,
+                       CASE q.report_kind WHEN 'day' THEN r.daily_since WHEN 'month' THEN r.monthly_since WHEN 'year' THEN r.yearly_since END AS report_since
+                FROM notification_queue q JOIN locations l ON l.id=q.location_id
+                LEFT JOIN schedule_versions s ON s.location_id=q.location_id AND s.day=q.schedule_day
+                LEFT JOIN recipients r ON r.location_id=q.location_id AND r.chat_id=q.chat_id
+                LEFT JOIN users u ON u.id=q.chat_id LEFT JOIN users owner ON owner.id=l.owner_id
+                WHERE NOT q.delivered AND NOT q.abandoned AND q.next_attempt <= now()
+                ORDER BY q.id FOR UPDATE OF q SKIP LOCKED LIMIT 1
+            """)
+            if not row:
+                return False
+            if (not row['allowed'] or not row['owner_allowed'] or
+                    (not row['report_kind'] and not row['schedule_day'] and not row['actual_allowed']) or
+                    (row['report_kind'] and (not row['report_since'] or row['report_since'] > row['report_due'])) or
+                    (row['schedule_day'] and (not row['schedule_current'] or not row['schedule_allowed'] or row['schedule_expired'] or row['schedule_past']))):
+                await conn.execute("UPDATE notification_queue SET abandoned=true WHERE id=$1", row['id'])
+                return True
+            if row['schedule_day'] and not row['schedule_fresh']:
+                await conn.execute("UPDATE notification_queue SET next_attempt=now()+interval '60 seconds' WHERE id=$1", row['id'])
+                return True
+            text, image = row['text'], row['image']
+            if row['report_kind'] and image is None:
+                start, end, boundaries, labels = reports.period(row['report_kind'], row['report_due'], previous=True)
+                # The connection is already holding the job lock, so use it for the consistent read.
+                location_id = await conn.fetchval('SELECT location_id FROM notification_queue WHERE id=$1', row['id'])
+                owner_id = await conn.fetchval('SELECT owner_id FROM locations WHERE id=$1', location_id)
+                intervals = await power_intervals(conn, owner_id, location_id, start, end)
+                result, image = await asyncio.to_thread(lambda: (calculate(intervals, start, end), reports.chart(intervals, boundaries, labels)))
+                text = reports.summary(row['name'], row['report_kind'], start, end, result, intervals, datetime.now(timezone.utc))
+                await conn.execute('UPDATE notification_queue SET text=$2, image=$3 WHERE id=$1', row['id'], text, image)
+            try:
+                if row['report_kind']:
+                    await bot.send_photo(row['chat_id'], BufferedInputFile(bytes(image), filename='report.png'), caption=text)
+                else:
+                    await bot.send_message(row['chat_id'], text)
+            except TelegramRetryAfter as exc:
+                logging.warning('Telegram обмежив частоту доставки завдання %s; повтор через %s с', row['id'], exc.retry_after)
+                await conn.execute("UPDATE notification_queue SET next_attempt=now()+$2*interval '1 second' WHERE id=$1", row['id'], exc.retry_after)
+            except TelegramForbiddenError:
+                logging.warning('Telegram відхилив доставку завдання %s: немає доступу', row['id'])
+                await conn.execute("UPDATE notification_queue SET abandoned=true WHERE id=$1", row['id'])
+            except (TelegramAPIError, OSError, asyncio.TimeoutError):
+                logging.warning('Помилка доставки завдання %s; спроба %s', row['id'], row['attempts'] + 1)
+                await conn.execute("""UPDATE notification_queue SET attempts=attempts+1,
+                    abandoned=(attempts+1 >= 5), next_attempt=now()+interval '30 seconds' WHERE id=$1""", row['id'])
+            else:
+                await conn.execute("UPDATE notification_queue SET delivered=true WHERE id=$1", row['id'])
+            return True
+
+
+async def run(pool, bot):
+    while True:
+        if not await deliver_one(pool, bot):
+            await asyncio.sleep(2)

@@ -1,0 +1,98 @@
+{
+  "description": "Синтетические сокращённые примеры по наблюдавшейся структуре, не реальные графики. Отсутствующие слоты означают неизвестность.",
+  "direct": {
+    "date_today": "2026-11-07",
+    "date_tomorrow": "2026-11-08",
+    "regions": [
+      {
+        "cpu": "example",
+        "name_ua": "Приклад",
+        "schedule": {
+          "1.1": {
+            "2026-11-07": {
+              "00:00": 1,
+              "00:30": 2,
+              "01:00": 0
+            },
+            "2026-11-08": {
+              "00:00": 0
+            }
+          }
+        }
+      },
+      {
+        "cpu": "empty",
+        "name_ua": "Немає даних",
+        "schedule": null
+      }
+    ]
+  },
+  "wrapped": {
+    "body": "{\"date_today\": \"2026-11-07\", \"regions\": [{\"cpu\": \"example\", \"schedule\": {\"1.1\": {\"2026-11-07\": {\"00:00\": 1, \"00:30\": 2}}}, \"emergency\": false}]}",
+    "timestamp": 1794075939397
+  },
+  "stale": {
+    "date_today": "2026-11-06",
+    "regions": []
+  },
+  "errors": [
+    "timeout",
+    "invalid_json",
+    "http_500",
+    "http_304_without_cache"
+  ],
+  "monitoring": {
+    "zabbix_trigger": {
+      "0": "ON",
+      "1": "OFF",
+      "unknown": "UNKNOWN"
+    },
+    "zabbix_item": {
+      "1": "OFF",
+      "2": "ON"
+    },
+    "home_assistant": {
+      "grid": "ON",
+      "not_connected": "OFF",
+      "unavailable": "UNKNOWN"
+    },
+    "snmp": {
+      "admin_up_oper_up": "ON",
+      "admin_up_oper_down": "OFF",
+      "timeout": "UNKNOWN"
+    },
+    "zabbix_event_examples": {
+      "problem": {
+        "eventid": "100",
+        "value": "1",
+        "clock": "1794050445",
+        "r_eventid": "101"
+      },
+      "recovery": {
+        "eventid": "101",
+        "value": "0",
+        "clock": "1794051645"
+      },
+      "manual_close_action": {
+        "action": "1"
+      }
+    }
+  },
+  "missing_tomorrow": {
+    "date_today": "2026-11-07",
+    "date_tomorrow": "2026-11-08",
+    "regions": [
+      {
+        "cpu": "example",
+        "schedule": {
+          "1.1": {
+            "2026-11-07": {
+              "00:00": 1,
+              "00:30": 2
+            }
+          }
+        }
+      }
+    ]
+  }
+}
