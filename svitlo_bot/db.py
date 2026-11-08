@@ -189,6 +189,13 @@ async def connect(dsn: str) -> asyncpg.Pool:
                         );
                     """)
                     await conn.execute("INSERT INTO schema_migrations(version) VALUES (14)")
+                if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 15)"):
+                    await conn.execute("""ALTER TABLE subscription_payments
+                        ADD COLUMN admin_notice_delivered boolean NOT NULL DEFAULT true,
+                        ADD COLUMN admin_notice_abandoned boolean NOT NULL DEFAULT false,
+                        ADD COLUMN admin_notice_attempts integer NOT NULL DEFAULT 0,
+                        ADD COLUMN admin_notice_next timestamptz NOT NULL DEFAULT now()""")
+                    await conn.execute("INSERT INTO schema_migrations(version) VALUES (15)")
     except BaseException:
         await pool.close()
         raise
@@ -206,8 +213,7 @@ async def add_location_with_limit(pool, owner_id, name):
             allowed = await conn.fetchval("""SELECT $1=174100936 OR (
                 EXISTS(SELECT 1 FROM users WHERE id=$1 AND approved) AND
                 (SELECT count(*) FROM locations WHERE owner_id=$1) < GREATEST(
-                    COALESCE((SELECT object_limit FROM users WHERE id=$1 AND approved),0),
-                    CASE WHEN EXISTS(SELECT 1 FROM subscription_payments WHERE user_id=$1 AND NOT refunded AND expires_at>now()) THEN 1 ELSE 0 END))""", owner_id)
+                    COALESCE((SELECT object_limit FROM users WHERE id=$1 AND approved),0), 1))""", owner_id)
             if not allowed:
                 return None
             return await conn.fetchval('INSERT INTO locations(owner_id,name) VALUES($1,$2) RETURNING id', owner_id, name)
@@ -221,12 +227,16 @@ async def set_object_limit(pool, user_id, limit):
 
 
 async def subscription_status(pool, user_id):
-    return await pool.fetchrow("""SELECT u.object_limit,
+    return await pool.fetchrow("""SELECT u.object_limit, u.approved,
         (SELECT max(expires_at) FROM subscription_payments WHERE user_id=$1 AND NOT refunded) AS expires_at,
         (SELECT p.charge_id FROM subscription_payments p WHERE p.user_id=$1 AND p.first_payment
            AND p.payload=(SELECT q.payload FROM subscription_payments q WHERE q.user_id=$1 AND NOT q.refunded ORDER BY q.expires_at DESC LIMIT 1)
            LIMIT 1) AS charge_id
         FROM users u WHERE u.id=$1""", user_id)
+
+
+async def has_donation(pool, user_id):
+    return await pool.fetchval('SELECT EXISTS(SELECT 1 FROM subscription_payments WHERE user_id=$1 AND NOT refunded)', user_id)
 
 
 async def create_subscription_invoice(pool, payload, user_id, amount):
@@ -242,7 +252,7 @@ async def reserve_subscription_checkout(pool, payload, user_id, amount):
         async with conn.transaction():
             await conn.execute('SELECT pg_advisory_xact_lock($1)', -user_id)
             eligible = await conn.fetchval("""SELECT
-                EXISTS(SELECT 1 FROM users WHERE id=$1 AND approved)
+                EXISTS(SELECT 1 FROM users WHERE id=$1)
                 AND NOT EXISTS(SELECT 1 FROM subscription_payments WHERE user_id=$1 AND NOT refunded AND expires_at>now())
                 AND NOT EXISTS(SELECT 1 FROM subscription_invoices WHERE user_id=$1 AND reserved_at>now()-interval '10 minutes')""", user_id)
             if not eligible:
@@ -254,8 +264,8 @@ async def record_subscription_payment(pool, payload, user_id, amount, charge_id,
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute('SELECT pg_advisory_xact_lock($1)', -user_id)
-            return await conn.execute("""INSERT INTO subscription_payments(charge_id,payload,user_id,amount,expires_at,first_payment,refunded)
-                SELECT $1,payload,user_id,amount,$5,$6,EXISTS(SELECT 1 FROM subscription_refunds WHERE charge_id=$1 AND user_id=$3)
+            return await conn.execute("""INSERT INTO subscription_payments(charge_id,payload,user_id,amount,expires_at,first_payment,refunded,admin_notice_delivered)
+                SELECT $1,payload,user_id,amount,$5,$6,EXISTS(SELECT 1 FROM subscription_refunds WHERE charge_id=$1 AND user_id=$3),false
                 FROM subscription_invoices WHERE payload=$2 AND user_id=$3 AND amount=$4
                 ON CONFLICT(charge_id) DO NOTHING""", charge_id, payload, user_id, amount, expires_at, first) == 'INSERT 0 1'
 

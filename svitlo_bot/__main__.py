@@ -55,7 +55,11 @@ class AccessControl(BaseMiddleware):
                 or isinstance(getattr(event, 'refunded_payment', None), RefundedPayment)):
             return await handler(event, data)
         if user.id != ADMIN_ID and not await db.remember_user(data['pool'], user.id, user.username):
-            await event.answer(f"Доступ не надано. Повідомте адміністратору свій Telegram ID: {user.id}.")
+            command = event.text.split(maxsplit=1)[0].split('@', 1)[0] if isinstance(event.text, str) and event.text.split() else ''
+            if command == '/start':
+                await subscription_welcome(event, data['pool'])
+            else:
+                await event.answer(f"Для початку натисніть /start. Ваш Telegram ID: {user.id}.")
             return
         return await handler(event, data)
 
@@ -68,9 +72,12 @@ class CallbackAccess(BaseMiddleware):
         if not event.message or event.message.chat.type != ChatType.PRIVATE:
             await event.answer()
             return
-        if event.from_user.id != ADMIN_ID and not await db.approved(data['pool'], event.from_user.id):
-            await event.answer("Доступ не схвалено.", show_alert=True)
-            return
+        if event.from_user.id != ADMIN_ID:
+            if event.data in ('ui:welcome', 'ui:subscription', 'ui:subscribe', 'ui:unsub'):
+                await db.remember_user(data['pool'], event.from_user.id, event.from_user.username)
+            elif not await db.approved(data['pool'], event.from_user.id):
+                await event.answer("Доступ не схвалено.", show_alert=True)
+                return
         return await handler(event, data)
 
 
@@ -118,12 +125,26 @@ def command_message(callback, text):
     return SimpleNamespace(text=text, from_user=callback.from_user, answer=callback.message.answer)
 
 
+async def subscription_welcome(message, pool):
+    status = await db.subscription_status(pool, message.from_user.id)
+    active = status and status['expires_at'] and status['expires_at'] > datetime.now(timezone.utc)
+    offer = ('⭐ Регулярна підтримка активна.' if active else '⭐ За бажанням можна підтримати бота: 69 Stars кожні 30 днів з автоматичним продовженням. Його можна скасувати.')
+    await message.answer(
+        '💡 Вітаємо у Svitlo Bot!\n\n'
+        '📅 Графік відключень на сьогодні та завтра, якщо опублікований.\n'
+        '🔔 Сповіщення про зміни графіка та фактичний стан світла.\n'
+        '📊 Статистика електропостачання за даними ваших джерел.\n\n'
+        + offer + '\nПідтримка добровільна і не впливає на можливості бота. Для роботи потрібен доступ від адміністратора.\n'
+        f'Повідомте адміністратору ваш Telegram ID: {message.from_user.id}.',
+        reply_markup=buttons([('⭐ Керувати підтримкою' if active else '⭐ Підтримати бота', 'ui:subscription')]))
+
+
 async def objects_menu(message, pool):
     rows = await db.list_locations(pool, message.from_user.id)
     items = [(row['name'], f"ui:object:{row['id']}") for row in rows]
     items.append(('➕ Додати об’єкт', 'ui:add'))
     if message.from_user.id != ADMIN_ID:
-        items.append(('⭐ Підписка', 'ui:subscription'))
+        items.append(('⭐ Підтримати бота', 'ui:subscription'))
     await message.answer('🏠 Мої об’єкти:' if rows else 'Об’єктів ще немає. Додайте перший об’єкт.', reply_markup=buttons(items))
 
 
@@ -206,7 +227,7 @@ async def receive_location_name(message: Message, state: FSMContext, pool):
         location_id = await db.add_location_with_limit(pool, message.from_user.id, name)
         await state.clear()
         if location_id is None:
-            await message.answer('Досягнуто дозволеної кількості об’єктів. Оформіть підписку в «Мої об’єкти» або зверніться до адміністратора.')
+            await message.answer('Досягнуто дозволеної кількості об’єктів. Зверніться до адміністратора, щоб збільшити ліміт.')
             return
         await message.answer("Об’єкт додано. Отримувачів ще не налаштовано.")
         await object_menu(message, pool, message.from_user.id, location_id)
@@ -821,7 +842,9 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
     parts = callback.data.split(':')
     action = parts[1]
     await callback.answer()
-    if action == 'add':
+    if action == 'welcome':
+        await subscription_welcome(command_message(callback, ''), pool)
+    elif action == 'add':
         await state.set_state(Form.location_name)
         await callback.message.answer("Введіть назву об’єкта або «Скасувати».")
     elif action == 'subscription':
@@ -829,41 +852,48 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
         now = datetime.now(timezone.utc)
         expires = status['expires_at'] if status else None
         if expires and expires > now:
-            text = f"⭐ Підписка активна до {expires.astimezone(ZoneInfo('Europe/Kyiv')):%d.%m.%Y %H:%M} (Київ)."
+            text = f"⭐ Регулярна підтримка активна до {expires.astimezone(ZoneInfo('Europe/Kyiv')):%d.%m.%Y %H:%M} (Київ)."
             items = [('Скасувати автопродовження', 'ui:unsub')] if status['charge_id'] else []
         else:
-            text = '⭐ Підписка: 69 Stars кожні 30 днів з автоматичним продовженням. Дозволяє один об’єкт. Для допомоги: /paysupport.'
-            items = [('⭐ Оформити за 69 Stars', 'ui:subscribe')]
-        items.append(('⬅️ Мої об’єкти', 'ui:locations'))
+            text = '⭐ Добровільна підтримка: 69 Stars кожні 30 днів з автоматичним продовженням. Можливості бота не залежать від підтримки. Для допомоги: /paysupport.'
+            items = [('⭐ Підтримувати за 69 Stars', 'ui:subscribe')]
+        if not status or not status['approved']:
+            text += f'\nДля роботи потрібен доступ від адміністратора. Ваш Telegram ID: {callback.from_user.id}.'
+            items.append(('⬅️ До початку', 'ui:welcome'))
+        else:
+            items.append(('⬅️ Мої об’єкти', 'ui:locations'))
         await callback.message.answer(text, reply_markup=buttons(items))
     elif action == 'subscribe':
         status = await db.subscription_status(pool, callback.from_user.id)
         if status and status['expires_at'] and status['expires_at'] > datetime.now(timezone.utc):
-            await callback.message.answer('Підписка вже активна.')
+            await callback.message.answer('Регулярна підтримка вже активна.')
             return
         payload = 'svitlo:' + uuid4().hex
         await db.create_subscription_invoice(pool, payload, callback.from_user.id, 69)
         try:
-            url = await callback.bot.create_invoice_link(title='Підписка Svitlo Bot',
-                description='Один об’єкт, 69 Stars кожні 30 днів. Автоматичне продовження.',
+            url = await callback.bot.create_invoice_link(title='Підтримка Svitlo Bot',
+                description='Добровільна підтримка: 69 Stars кожні 30 днів з автоматичним продовженням.',
                 payload=payload, currency='XTR', prices=[LabeledPrice(label='30 днів', amount=69)], subscription_period=2592000)
         except TelegramAPIError:
             await callback.message.answer('Не вдалося створити рахунок. Спробуйте пізніше.')
             return
-        await callback.message.answer('Після оплати підписка автоматично продовжуватиметься кожні 30 днів.',
+        notice = 'Добровільна підтримка автоматично продовжуватиметься кожні 30 днів. Її можна скасувати.'
+        if not status or not status['approved']:
+            notice += ' Доступ до бота надає адміністратор незалежно від підтримки.'
+        await callback.message.answer(notice,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='⭐ Оплатити 69 Stars', url=url)],
-                                                               [InlineKeyboardButton(text='⬅️ До підписки', callback_data='ui:subscription')]]))
+                                                               [InlineKeyboardButton(text='⬅️ До підтримки', callback_data='ui:subscription')]]))
     elif action == 'unsub':
         status = await db.subscription_status(pool, callback.from_user.id)
         if not status or not status['charge_id'] or not status['expires_at'] or status['expires_at'] <= datetime.now(timezone.utc):
-            await callback.message.answer('Активну підписку не знайдено.')
+            await callback.message.answer('Активну регулярну підтримку не знайдено.')
             return
         try:
             await callback.bot.edit_user_star_subscription(user_id=callback.from_user.id, telegram_payment_charge_id=status['charge_id'], is_canceled=True)
         except TelegramAPIError:
             await callback.message.answer('Не вдалося скасувати автопродовження. Спробуйте ще раз або зверніться до підтримки /paysupport.')
             return
-        await callback.message.answer('Автопродовження скасовано. Підписка діє до кінця оплаченого періоду.')
+        await callback.message.answer('Автопродовження підтримки скасовано. Дякуємо!')
     elif action == 'locations':
         await state.clear()
         await objects_menu(command_message(callback, ''), pool)
@@ -1201,6 +1231,13 @@ async def admin_buttons(callback: CallbackQuery, state: FSMContext, pool):
         await state.set_state(Form.add_user)
         await callback.message.answer('Введіть Telegram ID або @username користувача. Для пошуку за @username користувач має спочатку написати боту.',
             reply_markup=buttons([('⬅️ Адмін-меню', 'adm:menu')]))
+    elif action == 'grant' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 16 and 0 < int(parts[2]) < 2**52:
+        user_id = int(parts[2])
+        if not await db.has_donation(pool, user_id):
+            await callback.message.answer('Підтверджений платіж не знайдено.')
+            return
+        await db.add_user(pool, user_id)
+        await callback.message.answer('Доступ користувачу надано.')
     elif action == 'limits' and len(parts) == 2:
         rows = await db.approved_users(pool)
         items = [(f"@{r['username']} ({r['id']})" if r['username'] else str(r['id']), f"adm:limit:{r['id']}") for r in rows]
@@ -1209,7 +1246,7 @@ async def admin_buttons(callback: CallbackQuery, state: FSMContext, pool):
     elif action == 'limit' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
         await state.update_data(limit_user_id=int(parts[2]))
         await state.set_state(Form.object_limit)
-        await callback.message.answer('Введіть дозволену кількість об’єктів від 0 до 1000. Існуючі об’єкти залишаться доступними.')
+        await callback.message.answer('Введіть дозволену кількість об’єктів від 1 до 1000. Існуючі об’єкти залишаться доступними.')
     elif action == 'users':
         rows = await db.approved_users(pool)
         await callback.message.answer("Оберіть користувача для відкликання доступу:" if rows else "Список порожній.",
@@ -1322,8 +1359,8 @@ async def receive_object_limit(message: Message, state: FSMContext, pool):
     if message.from_user.id != ADMIN_ID:
         return
     value = (message.text or '').strip()
-    if not value.isascii() or not value.isdigit() or len(value) > 4 or int(value) > 1000:
-        await message.answer('Введіть ціле число від 0 до 1000.')
+    if not value.isascii() or not value.isdigit() or len(value) > 4 or not 1 <= int(value) <= 1000:
+        await message.answer('Введіть ціле число від 1 до 1000.')
         return
     context = await state.get_data()
     user_id = context.get('limit_user_id')
@@ -1414,7 +1451,7 @@ async def manage_recipients(message: Message, pool) -> None:
 @router.pre_checkout_query()
 async def subscription_checkout(query, pool):
     allowed = query.currency == 'XTR' and await db.reserve_subscription_checkout(pool, query.invoice_payload, query.from_user.id, query.total_amount)
-    await query.answer(ok=True) if allowed else await query.answer(ok=False, error_message='Не вдалося підтвердити підписку. Зверніться до підтримки /paysupport.')
+    await query.answer(ok=True) if allowed else await query.answer(ok=False, error_message='Не вдалося підтвердити платіж. Зверніться до підтримки /paysupport.')
 
 
 @router.message(F.successful_payment, F.chat.type == ChatType.PRIVATE)
@@ -1422,13 +1459,16 @@ async def subscription_paid(message: Message, pool):
     payment = message.successful_payment
     if (payment.currency != 'XTR' or not payment.is_recurring or not payment.subscription_expiration_date
             or not await db.valid_subscription_invoice(pool, payment.invoice_payload, message.from_user.id, payment.total_amount)):
-        logging.error('Не вдалося зіставити платіж підписки з рахунком')
-        await message.answer('Не вдалося підтвердити підписку. Зверніться до підтримки /paysupport.')
+        logging.error('Не вдалося зіставити платіж підтримки з рахунком')
+        await message.answer('Не вдалося підтвердити платіж. Зверніться до підтримки /paysupport.')
         return
     expiry = datetime.fromtimestamp(payment.subscription_expiration_date, timezone.utc)
     await db.record_subscription_payment(pool, payment.invoice_payload, message.from_user.id, payment.total_amount,
                                          payment.telegram_payment_charge_id, expiry, bool(payment.is_first_recurring))
-    await message.answer(f"⭐ Підписку оплачено до {expiry.astimezone(ZoneInfo('Europe/Kyiv')):%d.%m.%Y %H:%M} (Київ).")
+    text = f"⭐ Дякуємо за підтримку! Оплачений період до {expiry.astimezone(ZoneInfo('Europe/Kyiv')):%d.%m.%Y %H:%M} (Київ)."
+    if message.from_user.id != ADMIN_ID and not await db.approved(pool, message.from_user.id):
+        text += f" Для роботи потрібен доступ від адміністратора. Ваш Telegram ID: {message.from_user.id}."
+    await message.answer(text)
 
 
 @router.message(F.refunded_payment, F.chat.type == ChatType.PRIVATE)
@@ -1453,7 +1493,7 @@ async def add(message: Message, pool) -> None:
         await message.answer("Вкажіть назву об’єкта після команди /add (до 100 символів).")
         return
     created = await db.add_location_with_limit(pool, message.from_user.id, name)
-    await message.answer("Об’єкт додано." if created else "Досягнуто дозволеної кількості об’єктів. Оформіть підписку в «Мої об’єкти» або зверніться до адміністратора.")
+    await message.answer("Об’єкт додано." if created else "Досягнуто дозволеної кількості об’єктів. Зверніться до адміністратора, щоб збільшити ліміт.")
 
 
 @router.message(Command("locations"), F.chat.type == ChatType.PRIVATE)

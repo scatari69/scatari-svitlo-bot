@@ -6,6 +6,42 @@ from svitlo_bot import db
 
 @unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "TEST_DATABASE_URL is not set")
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_donation_notification_is_queued_once_and_retried(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+        from svitlo_bot.notifications import deliver_donation_one
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, payload, charge = 100025, 'test_donation_100025', 'donation_charge_100025'
+        try:
+            await db.remember_user(pool, owner, 'donor')
+            await db.create_subscription_invoice(pool, payload, owner, 69)
+            expiry = datetime.now(timezone.utc) + timedelta(days=30)
+            self.assertTrue(await db.record_subscription_payment(pool, payload, owner, 69, charge, expiry, True))
+            self.assertFalse(await db.record_subscription_payment(pool, payload, owner, 69, charge, expiry, True))
+            bot = AsyncMock()
+            bot.send_message.side_effect = OSError('offline')
+            self.assertTrue(await deliver_donation_one(pool, bot))
+            self.assertEqual(await pool.fetchval('SELECT admin_notice_attempts FROM subscription_payments WHERE charge_id=$1', charge), 1)
+            await pool.execute('UPDATE subscription_payments SET admin_notice_next=now() WHERE charge_id=$1', charge)
+            bot.send_message.side_effect = None
+            self.assertTrue(await deliver_donation_one(pool, bot))
+            args = bot.send_message.await_args
+            self.assertEqual(args.args[0], 174100936)
+            self.assertIn('69 Stars', args.args[1])
+            self.assertEqual(args.kwargs['reply_markup'].inline_keyboard[0][0].callback_data, f'adm:grant:{owner}')
+            self.assertFalse(await deliver_donation_one(pool, bot))
+            await db.set_approval(pool, owner, True)
+            await db.create_subscription_invoice(pool, 'second_donation_100025', owner, 69)
+            await db.record_subscription_payment(pool, 'second_donation_100025', owner, 69, 'second_charge_100025', expiry, True)
+            self.assertTrue(await deliver_donation_one(pool, bot))
+            self.assertIn('Доступ уже надано', bot.send_message.await_args.args[1])
+            self.assertIsNone(bot.send_message.await_args.kwargs['reply_markup'])
+        finally:
+            await pool.execute('DELETE FROM subscription_payments WHERE user_id=$1', owner)
+            await pool.execute('DELETE FROM subscription_invoices WHERE user_id=$1', owner)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
     async def test_admin_adds_unknown_user_and_preserves_existing_grants(self):
         pool = await db.connect(os.environ['TEST_DATABASE_URL'])
         owner = 100022
@@ -25,7 +61,27 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await pool.execute('DELETE FROM users WHERE id=$1', owner)
             await pool.close()
 
-    async def test_subscription_limit_is_atomic_and_respects_refunds(self):
+    async def test_subscription_can_be_paid_before_administrator_approval(self):
+        from datetime import datetime, timedelta, timezone
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, payload = 100024, 'test_preapproval_100024'
+        try:
+            await db.remember_user(pool, owner, 'visitor')
+            await db.create_subscription_invoice(pool, payload, owner, 69)
+            self.assertTrue(await db.reserve_subscription_checkout(pool, payload, owner, 69))
+            expiry = datetime.now(timezone.utc) + timedelta(days=30)
+            await db.record_subscription_payment(pool, payload, owner, 69, 'preapproval_charge', expiry, True)
+            self.assertIsNone(await db.add_location_with_limit(pool, owner, 'Дім'))
+            await db.set_approval(pool, owner, True)
+            self.assertIsNotNone(await db.add_location_with_limit(pool, owner, 'Дім'))
+        finally:
+            await pool.execute('DELETE FROM locations WHERE owner_id=$1', owner)
+            await pool.execute('DELETE FROM subscription_payments WHERE user_id=$1', owner)
+            await pool.execute('DELETE FROM subscription_invoices WHERE user_id=$1', owner)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
+    async def test_object_limit_is_independent_of_donations(self):
         import asyncio
         from datetime import datetime, timedelta, timezone
         pool = await db.connect(os.environ['TEST_DATABASE_URL'])
@@ -33,7 +89,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         try:
             await db.remember_user(pool, owner, 'subscriber')
             await db.set_approval(pool, owner, True)
-            self.assertIsNone(await db.add_location_with_limit(pool, owner, 'Дім'))
+            results = await asyncio.gather(db.add_location_with_limit(pool, owner, 'Один'), db.add_location_with_limit(pool, owner, 'Два'))
+            self.assertEqual(sum(value is not None for value in results), 1)
             await db.create_subscription_invoice(pool, payload, owner, 69)
             self.assertFalse(await db.reserve_subscription_checkout(pool, payload, owner, 1))
             self.assertTrue(await db.reserve_subscription_checkout(pool, payload, owner, 69))
@@ -44,8 +101,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await db.refund_subscription_payment(pool, owner, 'early_refund_100021'))
             self.assertTrue(await db.record_subscription_payment(pool, payload, owner, 69, 'early_refund_100021', expiry, False))
             self.assertTrue(await pool.fetchval("SELECT refunded FROM subscription_payments WHERE charge_id='early_refund_100021'"))
-            results = await asyncio.gather(db.add_location_with_limit(pool, owner, 'Один'), db.add_location_with_limit(pool, owner, 'Два'))
-            self.assertEqual(sum(value is not None for value in results), 1)
+            self.assertIsNone(await db.add_location_with_limit(pool, owner, 'Додатковий'))
             self.assertTrue(await db.set_object_limit(pool, owner, 2))
             self.assertIsNotNone(await db.add_location_with_limit(pool, owner, 'Другий'))
             self.assertIsNone(await db.add_location_with_limit(pool, owner, 'Третій'))
@@ -53,6 +109,9 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await db.set_object_limit(pool, owner, 0)
             self.assertIsNone(await db.add_location_with_limit(pool, owner, 'Третій'))
             self.assertEqual(len(await db.list_locations(pool, owner)), 2)
+            await pool.execute('DELETE FROM locations WHERE owner_id=$1', owner)
+            self.assertIsNotNone(await db.add_location_with_limit(pool, owner, 'Після повернення'))
+            self.assertIsNone(await db.add_location_with_limit(pool, owner, 'Другий після повернення'))
             await db.set_object_limit(pool, owner, 3)
             await db.set_approval(pool, owner, False)
             self.assertIsNone(await db.add_location_with_limit(pool, owner, 'Доступ відкликано'))
@@ -198,7 +257,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             row = await db.get_location(pool, 100001, location_id)
             self.assertEqual((row["name"], row["schedule_source"], row["region"], row["queue"]),
                              ("Нова назва", 1, "kyiv", "1.1"))
-            self.assertEqual(await pool.fetchval("SELECT count(*) FROM schema_migrations"), 14)
+            self.assertEqual(await pool.fetchval("SELECT count(*) FROM schema_migrations"), 15)
         finally:
             await pool.execute("DELETE FROM locations WHERE id=$1 AND owner_id=$2", location_id, 100001)
             await pool.close()

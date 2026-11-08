@@ -4,7 +4,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.types import BufferedInputFile
+from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 from . import db, reports, schedule_alerts
 from .monitoring import power_intervals
@@ -83,7 +83,42 @@ async def deliver_one(pool, bot):
             return True
 
 
+async def deliver_donation_one(pool, bot):
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow("""SELECT p.charge_id,p.user_id,p.amount,u.username,u.approved
+                FROM subscription_payments p LEFT JOIN users u ON u.id=p.user_id
+                WHERE NOT p.admin_notice_delivered AND NOT p.admin_notice_abandoned AND NOT p.refunded
+                  AND p.admin_notice_next<=now()
+                ORDER BY p.admin_notice_next,p.charge_id FOR UPDATE OF p SKIP LOCKED LIMIT 1""")
+            if not row:
+                return False
+            username = f" (@{row['username']})" if row['username'] else ''
+            text = f"⭐ Отримано підтримку: {row['amount']} Stars.\nКористувач: {row['user_id']}{username}."
+            markup = None
+            if row['approved']:
+                text += '\nДоступ уже надано.'
+            else:
+                text += '\nНадати користувачу доступ до бота?'
+                markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='✅ Надати доступ', callback_data=f"adm:grant:{row['user_id']}")]])
+            try:
+                await bot.send_message(174100936, text, reply_markup=markup)
+            except TelegramRetryAfter as exc:
+                await conn.execute("UPDATE subscription_payments SET admin_notice_attempts=admin_notice_attempts+1, admin_notice_next=now()+$2*interval '1 second' WHERE charge_id=$1", row['charge_id'], exc.retry_after)
+            except TelegramForbiddenError:
+                logging.warning('Telegram відхилив повідомлення адміністратору про підтримку')
+                await conn.execute('UPDATE subscription_payments SET admin_notice_attempts=admin_notice_attempts+1, admin_notice_abandoned=true WHERE charge_id=$1', row['charge_id'])
+            except (TelegramAPIError, OSError, asyncio.TimeoutError):
+                logging.warning('Не вдалося повідомити адміністратору про підтримку')
+                await conn.execute("""UPDATE subscription_payments SET admin_notice_attempts=admin_notice_attempts+1,
+                    admin_notice_next=now()+interval '30 seconds' WHERE charge_id=$1""", row['charge_id'])
+            else:
+                await conn.execute('UPDATE subscription_payments SET admin_notice_delivered=true WHERE charge_id=$1', row['charge_id'])
+            return True
+
+
 async def run(pool, bot):
     while True:
-        if not await deliver_one(pool, bot):
+        donation_sent = await deliver_donation_one(pool, bot)
+        if not await deliver_one(pool, bot) and not donation_sent:
             await asyncio.sleep(2)
