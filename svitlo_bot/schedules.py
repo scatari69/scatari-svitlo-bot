@@ -18,6 +18,9 @@ URLS = (
 )
 
 
+SOURCE_NAMES = {1: "Джерело 1 (DTEK API)", 2: "Джерело 2 (Svitlo Proxy)", 3: "Alerts Energy"}
+
+
 def schedule_url(source: int, region: str = '') -> str:
     if source != 3:
         return URLS[source - 1]
@@ -89,7 +92,16 @@ def decode_alerts(payload: object, area: str) -> dict:
                     raise ValueError("Inconsistent tomorrow")
                 if status == 'EmergencyShutdowns':
                     region['emergency_days'].setdefault(queue, []).append(day.isoformat())
-                if status in ('ScheduleApplies', 'NoShutdowns') and hours:
+                    published = row.get(label + '_published_schedule')
+                    if isinstance(published, dict) and published.get('date_slug') == day.isoformat() and published.get('status') in ('ScheduleApplies', 'NoShutdowns'):
+                        candidate = published.get('hours')
+                        candidate_possible = published.get('possible', [])
+                        if (isinstance(candidate, list) and len(candidate) == 24
+                                and all(type(v) is int and v in (0, 1, 2, 3) for v in candidate)
+                                and isinstance(candidate_possible, list) and len(candidate_possible) in (0, 24)
+                                and all(type(v) is int and v in (0, 1, 2, 3) for v in candidate_possible)):
+                            hours, possible = candidate, candidate_possible
+                if status in ('ScheduleApplies', 'NoShutdowns', 'EmergencyShutdowns') and hours:
                     slots = {}
                     for hour, value in enumerate(hours):
                         for half in (0, 1):

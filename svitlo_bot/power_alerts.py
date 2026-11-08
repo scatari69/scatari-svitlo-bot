@@ -13,15 +13,14 @@ def schedule_context(rows, instant, state='OFF'):
     current = schedules.get(day, {}).get('schedule')
     if not current:
         return 'unknown', None
-    if current['emergency']:
-        return 'emergency', None
+    emergency = current['emergency']
     if not current['available'] or day_bounds(day)[1] - day_bounds(day)[0] != timedelta(days=1):
-        return 'unknown', None
+        return ('emergency' if emergency else 'unknown'), None
 
     slots = []
     for date, content in sorted(schedules.items()):
         result = content.get('schedule')
-        if not result or not result['available'] or result['emergency'] or day_bounds(date)[1] - day_bounds(date)[0] != timedelta(days=1):
+        if not result or not result['available'] or (result['emergency'] and not emergency) or day_bounds(date)[1] - day_bounds(date)[0] != timedelta(days=1):
             continue
         values = sorted(result['slots'].items())
         for index, (label, slot_state) in enumerate(values):
@@ -45,6 +44,9 @@ def schedule_context(rows, instant, state='OFF'):
             if cursor >= upper:
                 break
         status = 'unplanned' if cursor >= upper else 'unknown'
+
+    if emergency:
+        status = 'emergency'
 
     cursor, saw_state, upcoming = instant, False, None
     for start, end, slot_state, date in slots:
@@ -88,7 +90,8 @@ def outage_message(on_duration, exact, status, next_on, state='OFF'):
         'emergency': '⚠️ Діють аварійні відключення; графік може не діяти.',
     }
     next_label = 'вимкнення' if restoration else 'ввімкнення'
-    return f"{elapsed}\n\n{labels[status]}\n\n📅 Наступне {next_label}:\n{next_on or '⚪ Невідомо за графіком.'}"
+    heading = f'Орієнтовне {next_label} за опублікованим графіком' if status == 'emergency' and next_on else f'Наступне {next_label}'
+    return f"{elapsed}\n\n{labels[status]}\n\n📅 {heading}:\n{next_on or '⚪ Невідомо за графіком.'}"
 
 
 async def outage_context(conn, location_id, instant, state='OFF'):

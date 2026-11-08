@@ -73,6 +73,23 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             decode_alerts([row, row], 'kyiv')
 
+    def test_emergency_published_schedule_requires_matching_date_and_valid_hours(self):
+        row = {'initiator': 'op', 'queue': '1', 'today_date': '2026-11-07',
+               'tomorrow_date': '2026-11-08', 'today_status': 'EmergencyShutdowns',
+               'tomorrow_status': 'WaitingForSchedule', 'today': [], 'tomorrow': [],
+               'today_published_schedule': {'date_slug': '2026-11-07', 'status': 'ScheduleApplies',
+                                            'hours': [1, 2, 3] + [0] * 21, 'possible': [0] * 24}}
+        result = schedule_for(decode_alerts([row], 'kyiv'), 'kyiv:op', '1', date(2026, 11, 7))
+        self.assertTrue(result['emergency'])
+        self.assertTrue(result['available'])
+        self.assertEqual([result['slots'][t] for t in ('00:00', '01:00', '01:30', '02:00', '02:30')],
+                         ['OFF', 'OFF', 'ON', 'ON', 'OFF'])
+        row['today_published_schedule']['date_slug'] = '2026-11-06'
+        self.assertFalse(schedule_for(decode_alerts([row], 'kyiv'), 'kyiv:op', '1', date(2026, 11, 7))['available'])
+        row['today_published_schedule']['date_slug'] = '2026-11-07'
+        row['today_published_schedule']['hours'][0] = True
+        self.assertFalse(schedule_for(decode_alerts([row], 'kyiv'), 'kyiv:op', '1', date(2026, 11, 7))['available'])
+
     async def test_alerts_cache_uses_key_and_area(self):
         row = {'initiator': 'op', 'queue': '1', 'today_date': '2026-11-07',
                'tomorrow_date': '2026-11-08', 'today_status': 'WaitingForSchedule',

@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from . import db, diagnostics, ha_worker, health, notifications, power_alerts, reports, report_scheduler, schedule_alerts, snmp, source_manager, zabbix_webhook, zabbix_worker
 from .monitoring import power_intervals
 from .statistics import Interval, calculate
-from .schedules import URLS, ScheduleCache, schedule_for, schedule_url
+from .schedules import SOURCE_NAMES, URLS, ScheduleCache, schedule_for, schedule_url
 from .zabbix import ZabbixClient, ZabbixError
 from .network import SafeResolver, no_redirect_trace, normalize_origin, validate_origin
 
@@ -123,7 +123,7 @@ async def object_menu(message, pool, owner_id, location_id):
     if not location:
         await message.answer('Об’єкт не знайдено.')
         return
-    await message.answer(f"📍 {location['name']}", reply_markup=buttons([
+    await message.answer(f"📍 {location['name']}\n📡 Джерело графіка: {SOURCE_NAMES.get(location.get('schedule_source'), 'не налаштовано')}", reply_markup=buttons([
         ('💡 Стан світла', f'ui:status:{location_id}'),
         ('📅 Переглянути графік', f'ui:schedule:{location_id}'),
         ('📤 Надіслати графік', f'ui:sendlist:{location_id}'),
@@ -1362,7 +1362,7 @@ async def show_schedule(message: Message, pool, schedules, target_chat_id=None) 
         return
     today = datetime.now(ZoneInfo("Europe/Kyiv")).date()
     days = (today, today + timedelta(days=1))
-    results, details, notes = {}, [], {}
+    results, details, notes = {}, [f"📡 Джерело графіка: {SOURCE_NAMES[location['schedule_source']]}"], {}
     try:
         data, fetched, stale = await schedules.get(schedule_url(location['schedule_source'], location['region']))
     except (aiohttp.ClientError, TimeoutError, ValueError):
@@ -1399,11 +1399,18 @@ async def show_status(message: Message, pool) -> None:
     if not await db.get_location(pool, message.from_user.id, location_id):
         await message.answer("Об’єкт не знайдено.")
         return
+    now = datetime.now(timezone.utc)
     row = await db.latest_observation(pool, message.from_user.id, location_id)
-    if not row or row['valid_until'] <= datetime.now(timezone.utc) or row['state'] == 'UNKNOWN':
-        await message.answer("⚪ Стан електропостачання невідомий.")
-        return
-    await message.answer("🟢 Світло є." if row['state'] == 'ON' else "🔴 Світла немає.")
+    if not row or row['valid_until'] <= now or row['state'] == 'UNKNOWN':
+        status = "⚪ Стан електропостачання невідомий."
+    else:
+        status = "🟢 Світло є." if row['state'] == 'ON' else "🔴 Світла немає."
+    start, _, _, _ = reports.period('day', now)
+    intervals = await power_intervals(pool, message.from_user.id, location_id, start, now)
+    result = calculate(intervals, start, now)
+    await message.answer(f"{status}\n\nЗа сьогодні:\n🟢 Зі світлом: {reports.duration(result.on)}\n"
+                         f"🔴 Без світла: {reports.duration(result.off)}\n⚪ Немає даних: {reports.duration(result.unknown)}")
+
 
 
 async def main() -> None:

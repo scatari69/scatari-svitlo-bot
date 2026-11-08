@@ -30,7 +30,7 @@ class PowerAlertTests(unittest.TestCase):
         self.rows.append({'day': tomorrow, 'content': {'schedule': {'available': True, 'emergency': False, 'slots': following}}})
         self.assertEqual(schedule_context(self.rows, self.instant(22, 30))[1], '🟢 09.11.2026 01:00–24:00')
         self.result['emergency'] = True
-        self.assertEqual(schedule_context(self.rows, self.instant(22, 30)), ('emergency', None))
+        self.assertEqual(schedule_context(self.rows, self.instant(22, 30)), ('emergency', '🟢 09.11.2026 01:00–24:00'))
         self.assertEqual(schedule_context([], self.instant(22, 30)), ('unknown', None))
         self.result['emergency'] = False
         self.slots['10:00'] = 'UNKNOWN'
@@ -43,12 +43,20 @@ class PowerAlertTests(unittest.TestCase):
         self.assertEqual(schedule_context(self.rows, self.instant(10, 0), 'ON')[1], '🔴 12:00–14:00')
         self.assertEqual(schedule_context([], self.instant(10, 0), 'ON'), ('unknown', None))
         self.result['emergency'] = True
-        self.assertEqual(schedule_context(self.rows, self.instant(10, 0), 'ON'), ('emergency', None))
+        self.assertEqual(schedule_context(self.rows, self.instant(10, 0), 'ON'), ('emergency', '🔴 12:00–14:00'))
         text = outage_message(timedelta(minutes=27), True, 'planned', '🔴 12:00–14:00', 'ON')
         self.assertIn('🕑 Світла не було: 27 хв', text)
         self.assertIn('⚠️ Планове включення, відповідає графіку.', text)
         self.assertIn('📅 Наступне вимкнення:\n🔴 12:00–14:00', text)
         self.assertIn('Світла не було щонайменше: 27 хв', outage_message(timedelta(minutes=27), False, 'unknown', None, 'ON'))
+
+    def test_emergency_forecast_is_explicit_and_requires_schedule(self):
+        self.result['emergency'] = True
+        status, next_on = schedule_context(self.rows, self.instant(12, 30))
+        self.assertEqual((status, next_on), ('emergency', '🟢 14:00–24:00'))
+        self.assertIn('Орієнтовне ввімкнення за опублікованим графіком', outage_message(None, False, status, next_on))
+        self.result['available'] = False
+        self.assertEqual(schedule_context(self.rows, self.instant(12, 30)), ('emergency', None))
 
     def test_message_does_not_claim_unknown_duration(self):
         text = outage_message(timedelta(minutes=27), True, 'planned', '🟢 22:30–24:00')

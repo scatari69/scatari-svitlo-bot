@@ -441,6 +441,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         message.answer.assert_awaited_once()
         text = message.answer.await_args.args[0]
         self.assertIn('ГРАФІК ВІДКЛЮЧЕНЬ', text)
+        self.assertIn('Джерело графіка: Джерело 1 (DTEK API)', text)
         self.assertIn('СЬОГОДНІ', text)
         self.assertIn('❌ Без світла 22 год\n💡 Зі світлом 2 год', text)
         self.assertIn('🟢 00:00 ━ 02:00 (2 год)', text)
@@ -461,6 +462,39 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         pool = AsyncMock()
         await set_schedule(message, pool, schedules)
         pool.execute.assert_not_awaited()
+
+    async def test_status_shows_observed_totals_across_restart_gap(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        from svitlo_bot.monitoring import intervals_from_observations
+        end = datetime(2026, 11, 8, 12, tzinfo=timezone.utc)
+        start = end - timedelta(hours=3)
+        observations = [
+            {'state': 'ON', 'observed_at': start, 'valid_until': start + timedelta(hours=1)},
+            {'state': 'UNKNOWN', 'observed_at': start + timedelta(hours=1), 'valid_until': start + timedelta(hours=1, minutes=10)},
+            {'state': 'OFF', 'observed_at': start + timedelta(hours=1, minutes=10), 'valid_until': end},
+        ]
+        message = AsyncMock()
+        message.text, message.from_user.id = '/status 1', 42
+        pool = AsyncMock()
+        pool.fetchrow.side_effect = [{'name': 'Дім'}, {'state': 'OFF', 'valid_until': end + timedelta(minutes=1)}]
+        pool.fetch.return_value = observations
+        with patch('svitlo_bot.__main__.datetime') as clock, patch('svitlo_bot.__main__.reports.period', return_value=(start, end, [], [])):
+            clock.now.return_value = end
+            await show_status(message, pool)
+        text = message.answer.await_args.args[0]
+        self.assertIn('Зі світлом: 1 год 00 хв', text)
+        self.assertIn('Без світла: 1 год 50 хв', text)
+        self.assertIn('Немає даних: 0 год 10 хв', text)
+        self.assertEqual(len(intervals_from_observations(observations)), 3)
+
+    async def test_object_displays_selected_schedule_source(self):
+        from unittest.mock import patch
+        from svitlo_bot.__main__ import object_menu
+        message = AsyncMock()
+        with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value={'name': 'Дім', 'schedule_source': 3})):
+            await object_menu(message, object(), 42, 1)
+        self.assertIn('Джерело графіка: Alerts Energy', message.answer.await_args.args[0])
 
     async def test_status_hides_unknown_and_expired(self):
         from datetime import datetime, timedelta, timezone
