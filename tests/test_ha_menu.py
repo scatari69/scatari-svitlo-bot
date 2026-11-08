@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from cryptography.fernet import Fernet
-from svitlo_bot.__main__ import receive_ha_off, receive_ha_token, ha_buttons
+from svitlo_bot.__main__ import list_ha_entities, receive_ha_off, receive_ha_token, ha_buttons
 
 
 class State:
@@ -30,6 +30,24 @@ class Response:
 
 
 class HomeAssistantMenuTests(unittest.IsolatedAsyncioTestCase):
+    async def test_large_entity_list_is_bounded_and_search_covers_all_entities(self):
+        message = AsyncMock()
+        cipher = Fernet(Fernet.generate_key())
+        state = State({'ha_url': 'https://example.test', 'ha_secret': cipher.encrypt(b'token').decode()})
+        rows = [{'entity_id': f'sensor.entity_{i:03}', 'state': 'on',
+                 'attributes': {'friendly_name': 'Дуже довга назва ' * 20}} for i in range(200)]
+        response = Response()
+        response.json = AsyncMock(return_value=rows)
+        session = AsyncMock()
+        session.get = lambda *args, **kwargs: response
+        await list_ha_entities(message, state, await state.get_data(), cipher, session, [])
+        keyboard = message.answer.await_args.kwargs['reply_markup'].inline_keyboard
+        self.assertEqual(len(keyboard), 11)
+        self.assertTrue(all(len(row[0].text) <= 50 for row in keyboard))
+        self.assertEqual(len(state.data['ha_entities']), 10)
+        await list_ha_entities(message, state, await state.get_data(), cipher, session, [], 'entity_199')
+        self.assertEqual(state.data['ha_entities'], ['sensor.entity_199'])
+
     async def test_token_deleted_and_entities_discovered(self):
         message = AsyncMock()
         message.text = 'secret-token'

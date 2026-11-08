@@ -20,6 +20,29 @@ class State:
 
 
 class ZabbixMenuTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pause_and_delete_require_owned_source_and_delete_confirmation(self):
+        callback = AsyncMock()
+        callback.from_user.id = 77
+        state = State()
+        with patch('svitlo_bot.__main__.db.monitoring_source_status', AsyncMock(return_value={'paused': False})) as status, \
+             patch('svitlo_bot.__main__.db.pause_monitoring_source', AsyncMock()) as pause, \
+             patch('svitlo_bot.__main__.db.remove_monitoring_source', AsyncMock(return_value=True)) as remove:
+            callback.data = 'zb:stop:5'
+            await zabbix_buttons(callback, state, object(), object(), [], object())
+            self.assertEqual(pause.await_args.args[1:], (77, 5, True))
+            callback.data = 'zb:resume:5'
+            await zabbix_buttons(callback, state, object(), object(), [], object())
+            self.assertEqual(pause.await_args.args[1:], (77, 5, False))
+            callback.data = 'zb:delete:5'
+            await zabbix_buttons(callback, state, object(), object(), [], object())
+            remove.assert_not_awaited()
+            callback.data = 'zb:confirmdelete:5'
+            await zabbix_buttons(callback, state, object(), object(), [], object())
+            remove.assert_awaited_once()
+            status.return_value = None
+            await zabbix_buttons(callback, state, object(), object(), [], object())
+            remove.assert_awaited_once()
+
     async def test_token_is_deleted_and_encrypted_before_state_storage(self):
         message = AsyncMock()
         message.text = 'private-token'

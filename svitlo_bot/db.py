@@ -169,6 +169,9 @@ async def connect(dsn: str) -> asyncpg.Pool:
                         CREATE UNIQUE INDEX zabbix_recovery_one_active ON zabbix_recovery_streams(location_id) WHERE ended_at IS NULL;
                     """)
                     await conn.execute("INSERT INTO schema_migrations(version) VALUES (12)")
+                if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 13)"):
+                    await conn.execute("ALTER TABLE monitoring_sources ADD COLUMN paused boolean NOT NULL DEFAULT false")
+                    await conn.execute("INSERT INTO schema_migrations(version) VALUES (13)")
     except BaseException:
         await pool.close()
         raise
@@ -346,7 +349,7 @@ async def set_monitoring_source(pool, owner_id, location_id, kind, settings, sec
                 INSERT INTO monitoring_sources(location_id, kind, settings, secret)
                 SELECT id, $3, $4::jsonb, $5 FROM locations WHERE id=$1 AND owner_id=$2
                 ON CONFLICT(location_id) DO UPDATE SET kind=EXCLUDED.kind, settings=EXCLUDED.settings,
-                    secret=EXCLUDED.secret, revision=monitoring_sources.revision+1
+                    secret=EXCLUDED.secret, paused=false, revision=monitoring_sources.revision+1
                 RETURNING revision
             """, location_id, owner_id, kind, json.dumps(settings), secret)
             return row is not None
@@ -357,12 +360,27 @@ async def active_monitoring_sources(pool):
         SELECT s.location_id, s.kind, s.settings, s.secret, s.revision, s.created_at, l.owner_id
         FROM monitoring_sources s JOIN locations l ON l.id=s.location_id
         LEFT JOIN users u ON u.id=l.owner_id
-        WHERE l.owner_id=174100936 OR u.approved=true
+        WHERE NOT s.paused AND (l.owner_id=174100936 OR u.approved=true)
     """)
 
 
 async def monitoring_sources_exist(pool):
     return await pool.fetchval("SELECT EXISTS(SELECT 1 FROM monitoring_sources)")
+
+
+async def monitoring_source_status(pool, owner_id, location_id):
+    return await pool.fetchrow('''SELECT s.kind, s.paused FROM monitoring_sources s JOIN locations l ON l.id=s.location_id
+        WHERE l.id=$1 AND l.owner_id=$2''', location_id, owner_id)
+
+
+async def pause_monitoring_source(pool, owner_id, location_id, paused):
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute('SELECT pg_advisory_xact_lock($1)', location_id)
+            result = await conn.execute('''UPDATE monitoring_sources s SET paused=$3, revision=s.revision+1
+                FROM locations l WHERE s.location_id=l.id AND l.id=$1 AND l.owner_id=$2 AND s.paused<>$3''',
+                location_id, owner_id, paused)
+            return result == 'UPDATE 1'
 
 
 async def remove_monitoring_source(pool, owner_id, location_id):

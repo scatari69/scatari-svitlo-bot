@@ -5,15 +5,15 @@ async def snapshot(pool):
     return await pool.fetchrow("""
         SELECT
           (SELECT count(*) FROM monitoring_sources s JOIN locations l ON l.id=s.location_id
-            LEFT JOIN users u ON u.id=l.owner_id WHERE l.owner_id=174100936 OR u.approved=true) AS sources,
+            LEFT JOIN users u ON u.id=l.owner_id WHERE NOT s.paused AND (l.owner_id=174100936 OR u.approved=true)) AS sources,
           (SELECT count(*) FROM monitoring_sources s JOIN locations l ON l.id=s.location_id
             LEFT JOIN users u ON u.id=l.owner_id
             LEFT JOIN LATERAL (SELECT state,valid_until FROM observations WHERE location_id=l.id ORDER BY observed_at DESC LIMIT 1) o ON true
-            WHERE (l.owner_id=174100936 OR u.approved=true) AND (o.state IS NULL OR o.state='UNKNOWN' OR o.valid_until <= now())) AS unknown_sources,
+            WHERE NOT s.paused AND (l.owner_id=174100936 OR u.approved=true) AND (o.state IS NULL OR o.state='UNKNOWN' OR o.valid_until <= now())) AS unknown_sources,
           (SELECT count(*) FROM locations l LEFT JOIN users u ON u.id=l.owner_id
-            WHERE (l.owner_id=174100936 OR u.approved=true) AND l.schedule_source IN (1,2) AND l.region IS NOT NULL AND l.queue IS NOT NULL) AS schedules,
+            WHERE (l.owner_id=174100936 OR u.approved=true) AND l.schedule_source IN (1,2,3) AND l.region IS NOT NULL AND l.queue IS NOT NULL) AS schedules,
           (SELECT count(*) FROM locations l LEFT JOIN users u ON u.id=l.owner_id
-            WHERE (l.owner_id=174100936 OR u.approved=true) AND l.schedule_source IN (1,2) AND l.region IS NOT NULL AND l.queue IS NOT NULL
+            WHERE (l.owner_id=174100936 OR u.approved=true) AND l.schedule_source IN (1,2,3) AND l.region IS NOT NULL AND l.queue IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM schedule_versions s WHERE s.location_id=l.id AND s.day=(now() AT TIME ZONE 'Europe/Kyiv')::date
                 AND s.source=l.schedule_source AND s.region=l.region AND s.queue=l.queue AND s.checked_at >= now()-interval '35 minutes')) AS stale_schedules,
           (SELECT count(*) FROM notification_queue WHERE NOT delivered AND NOT abandoned) AS queued,

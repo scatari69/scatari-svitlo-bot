@@ -5,7 +5,7 @@ from unittest.mock import patch
 from datetime import date
 from pathlib import Path
 
-from svitlo_bot.schedules import ScheduleCache, URLS, decode_schedule, schedule_for
+from svitlo_bot.schedules import ScheduleCache, URLS, decode_alerts, decode_areas, decode_schedule, schedule_for, schedule_url
 
 FIXTURES = json.loads((Path(__file__).parent.parent / "docs/fixtures/source-examples.json").read_text())
 
@@ -30,10 +30,11 @@ class Response:
 
 class Session:
     def __init__(self, responses):
-        self.responses, self.calls = iter(responses), []
+        self.responses, self.calls, self.urls = iter(responses), [], []
 
     def get(self, url, **kwargs):
         self.calls.append(kwargs)
+        self.urls.append(url)
         return next(self.responses)
 
 
@@ -54,6 +55,74 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
         data = {'regions': [{'cpu': 'x', 'schedule': {'1': {'2026-11-07': {'00:00': True, '00:30': '2', '01:00': []}}}}]}
         result = schedule_for(data, 'x', '1', date(2026, 11, 7))
         self.assertFalse(result['available'])
+
+    def test_alerts_energy_dates_status_and_half_hours(self):
+        row = {'initiator': 'operator', 'queue': '1.1', 'today_date': '2026-11-07',
+               'tomorrow_date': '2026-11-08', 'today_status': 'ScheduleApplies',
+               'tomorrow_status': 'EmergencyShutdowns', 'today': [0, 1, 2, 3] + [0] * 20,
+               'tomorrow': [], 'today_possible': [0, 0, 0, 0, 2] + [0] * 19}
+        data = decode_alerts([row], 'kyiv')
+        result = schedule_for(data, 'kyiv:operator', '1.1', date(2026, 11, 7))
+        self.assertEqual([result['slots'][f'{h:02d}:{m:02d}'] for h in range(5) for m in (0, 30)],
+                         ['ON', 'ON', 'OFF', 'OFF', 'OFF', 'ON', 'ON', 'OFF', 'UNKNOWN', 'ON'])
+        tomorrow = schedule_for(data, 'kyiv:operator', '1.1', date(2026, 11, 8))
+        self.assertTrue(tomorrow['emergency'])
+        self.assertFalse(tomorrow['available'])
+        with self.assertRaises(ValueError):
+            decode_alerts([dict(row, today=[True] * 24)], 'kyiv')
+        with self.assertRaises(ValueError):
+            decode_alerts([row, row], 'kyiv')
+
+    async def test_alerts_cache_uses_key_and_area(self):
+        row = {'initiator': 'op', 'queue': '1', 'today_date': '2026-11-07',
+               'tomorrow_date': '2026-11-08', 'today_status': 'WaitingForSchedule',
+               'tomorrow_status': 'WaitingForSchedule', 'today': [], 'tomorrow': []}
+        session = Session([Response(200, [row])])
+        with patch.dict('os.environ', {'ALERTS_ENERGY_API_KEY': 'test-key'}):
+            cache = ScheduleCache(session)
+            first = await cache.get(schedule_url(3, 'kyiv:op'))
+            await cache.get(schedule_url(3, 'kyiv:op'))
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(session.calls[0]['headers']['Authorization'], 'Bearer test-key')
+        self.assertEqual(session.urls[0], URLS[2] + 'kyiv/shutdowns')
+        self.assertEqual(first[0]['regions'][0]['cpu'], 'kyiv:op')
+
+    async def test_alerts_areas_refresh_independently(self):
+        row = {'initiator': 'op', 'queue': '1', 'today_date': '2026-11-07',
+               'tomorrow_date': '2026-11-08', 'today_status': 'WaitingForSchedule',
+               'tomorrow_status': 'WaitingForSchedule', 'today': [], 'tomorrow': []}
+        session = Session([Response(200, [{'slug': 'kyiv', 'name': 'Київ'}]),
+                           Response(200, [row]), Response(200, [row])])
+        with patch.dict('os.environ', {'ALERTS_ENERGY_API_KEY': 'test-key'}), \
+             patch('svitlo_bot.schedules.time') as clock:
+            clock.monotonic.return_value = 100
+            cache = ScheduleCache(session)
+            areas = await cache.get(URLS[2] + 'overview')
+            kyiv, lviv = await asyncio.gather(cache.get(schedule_url(3, 'kyiv:op')),
+                                               cache.get(schedule_url(3, 'lviv:op')))
+            await cache.get(schedule_url(3, 'kyiv:op'))
+            self.assertEqual(areas[0]['regions'][0]['cpu'], 'kyiv')
+            self.assertEqual(kyiv[0]['regions'][0]['cpu'], 'kyiv:op')
+            self.assertEqual(lviv[0]['regions'][0]['cpu'], 'lviv:op')
+            self.assertEqual(len(session.calls), 3)
+        with self.assertRaises(ValueError):
+            schedule_url(3, '../other')
+        with self.assertRaises(ValueError):
+            decode_areas([{'slug': '../bad', 'name': 'x'}])
+
+    async def test_retry_after_is_respected(self):
+        session = Session([Response(429, headers={'Retry-After': '3600'})])
+        cache = ScheduleCache(session)
+        with patch.dict('os.environ', {'ALERTS_ENERGY_API_KEY': 'test-key'}), \
+             patch('svitlo_bot.schedules.time') as clock:
+            clock.monotonic.return_value = 100
+            with self.assertRaises(ValueError):
+                await cache.get(schedule_url(3, 'kyiv:op'))
+            clock.monotonic.return_value = 2000
+            with self.assertRaises(ValueError):
+                await cache.get(schedule_url(3, 'kyiv:op'))
+            self.assertEqual(len(session.calls), 1)
+            self.assertEqual(cache.retry_after[schedule_url(3, 'kyiv:op')], 3700)
 
     async def test_cache_shared_and_failed_refresh_keeps_timestamp(self):
         session = Session([Response(200, FIXTURES["direct"], {"ETag": "x"}), Response(500)])

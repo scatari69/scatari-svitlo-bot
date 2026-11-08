@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from . import db, diagnostics, ha_worker, health, notifications, power_alerts, reports, report_scheduler, schedule_alerts, snmp, source_manager, zabbix_webhook, zabbix_worker
 from .monitoring import power_intervals
 from .statistics import Interval, calculate
-from .schedules import URLS, ScheduleCache, schedule_for
+from .schedules import URLS, ScheduleCache, schedule_for, schedule_url
 from .zabbix import ZabbixClient, ZabbixError
 from .network import SafeResolver, no_redirect_trace, normalize_origin, validate_origin
 
@@ -32,6 +32,8 @@ TEST_POWER_EVENTS = {
     'power_unknown': ('ON', 'UNKNOWN'), 'link_on': ('UNKNOWN', 'ON'), 'link_off': ('UNKNOWN', 'OFF'),
 }
 menu = ReplyKeyboardMarkup(keyboard=[
+    [KeyboardButton(text="💡 Стан світла"), KeyboardButton(text="📅 Графік відключень")],
+    [KeyboardButton(text="📊 Статистика"), KeyboardButton(text="🔔 Сповіщення")],
     [KeyboardButton(text="🏠 Мої об’єкти")],
 ], resize_keyboard=True)
 
@@ -97,6 +99,14 @@ def buttons(items):
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, callback_data=value)] for label, value in items])
 
 
+async def recipient_name(bot, chat_id):
+    try:
+        chat = await bot.get_chat(chat_id)
+        return (chat.title or chat.full_name or str(chat_id))[:80]
+    except TelegramAPIError:
+        return str(chat_id)
+
+
 def command_message(callback, text):
     return SimpleNamespace(text=text, from_user=callback.from_user, answer=callback.message.answer)
 
@@ -116,6 +126,7 @@ async def object_menu(message, pool, owner_id, location_id):
     await message.answer(f"📍 {location['name']}", reply_markup=buttons([
         ('💡 Стан світла', f'ui:status:{location_id}'),
         ('📅 Переглянути графік', f'ui:schedule:{location_id}'),
+        ('📤 Надіслати графік', f'ui:sendlist:{location_id}'),
         ('📊 Статистика', f'ui:statsloc:{location_id}'),
         ('⚙️ Налаштувати графік', f'ui:loc:{location_id}'),
         ('📡 Джерело і тригер', f'ui:objectsources:{location_id}'),
@@ -132,7 +143,7 @@ async def settings_menu(message: Message, state: FSMContext, pool):
 
 @router.message(F.text.in_({"💡 Стан світла", "📅 Графік відключень", "📊 Статистика", "🔔 Сповіщення"}), F.chat.type == ChatType.PRIVATE)
 async def choose_location_message(message: Message, pool):
-    action = {"💡 Стан світла": "status", "📅 Графік відключень": "schedule", "📊 Статистика": "statsloc", "🔔 Сповіщення": "notloc"}[message.text]
+    action = {"💡 Стан світла": "status", "📅 Графік відключень": "schedule", "📊 Статистика": "statsloc", "🔔 Сповіщення": "objectrec"}[message.text]
     rows = await db.list_locations(pool, message.from_user.id)
     await message.answer("Оберіть об’єкт:" if rows else "Об’єктів ще немає. Додайте їх у налаштуваннях.",
                          reply_markup=buttons([(row['name'], f"ui:{action}:{row['id']}") for row in rows]) if rows else None)
@@ -283,12 +294,12 @@ async def list_ha_entities(message, state, context, cipher, session, allowed, qu
             continue
         choices.append((entity, name, str(row.get('state', 'unknown'))[:128]))
     choices.sort()
-    choices = choices[:99]
+    choices = choices[:10]
     await state.update_data(ha_entities=[entity for entity, _, _ in choices], ha_values=[raw for _, _, raw in choices])
     await state.set_state(None)
     items = [("🔍 Пошук сутності", "ha:search")]
-    items.extend((f'{name} ({entity})'[:100], f'ha:entity:{i}') for i, (entity, name, _) in enumerate(choices))
-    await message.answer("Оберіть сутність (показано до 99):" if choices else "Сутностей не знайдено.", reply_markup=buttons(items))
+    items.extend((f'{name} ({entity})'[:50], f'ha:entity:{i}') for i, (entity, name, _) in enumerate(choices))
+    await message.answer("Оберіть сутність (показано до 10; для інших скористайтеся пошуком):" if choices else "Сутностей не знайдено.", reply_markup=buttons(items))
 
 
 @router.message(Form.ha_url, F.chat.type == ChatType.PRIVATE, F.text)
@@ -708,9 +719,22 @@ async def zabbix_buttons(callback: CallbackQuery, state: FSMContext, pool, sourc
         rows = await db.list_locations(pool, callback.from_user.id)
         await callback.message.answer("Оберіть об’єкт:" if rows else "Об’єктів немає.",
             reply_markup=buttons([(row['name'], f"zb:stop:{row['id']}") for row in rows]) if rows else None)
-    elif action == 'stop' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
-        removed = await db.remove_monitoring_source(pool, callback.from_user.id, int(parts[2]))
-        await callback.message.answer("Моніторинг буде вимкнено." if removed else "Джерело з меню не знайдено. Джерело зі змінних сервера вимикає адміністратор.")
+    elif action in ('stop', 'resume', 'delete', 'confirmdelete') and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
+        location_id, owner_id = int(parts[2]), callback.from_user.id
+        source = await db.monitoring_source_status(pool, owner_id, location_id)
+        if not source:
+            await callback.message.answer('Збережене джерело не знайдено. Джерело зі змінних сервера вимикає адміністратор.')
+            return
+        if action == 'delete':
+            await callback.message.answer('Видалити налаштування джерела та збережений токен? Історія спостережень залишиться.', reply_markup=buttons([
+                ('🗑 Так, видалити', f'zb:confirmdelete:{location_id}'), ('⬅️ Скасувати', f'ui:objectsources:{location_id}')]))
+        elif action == 'confirmdelete':
+            removed = await db.remove_monitoring_source(pool, owner_id, location_id)
+            await callback.message.answer('Налаштування джерела видалено.' if removed else 'Джерело не знайдено.')
+        else:
+            paused = action == 'stop'
+            await db.pause_monitoring_source(pool, owner_id, location_id, paused)
+            await callback.message.answer('Моніторинг на паузі. Налаштування збережено.' if paused else 'Моніторинг відновлюється.')
     elif action == 'loc' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
         if not await db.get_location(pool, callback.from_user.id, int(parts[2])):
             await callback.message.answer("Об’єкт не знайдено.")
@@ -785,18 +809,47 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
     elif action == 'object' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
         await state.clear()
         await object_menu(callback.message, pool, callback.from_user.id, int(parts[2]))
+    elif action in ('sendlist', 'sendto') and len(parts) in (3, 4) and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
+        location_id, owner_id = int(parts[2]), callback.from_user.id
+        if not await db.get_location(pool, owner_id, location_id):
+            await callback.message.answer('Об’єкт не знайдено.')
+            return
+        recipients = await db.list_recipients(pool, location_id)
+        if action == 'sendlist' and len(parts) == 3:
+            items = []
+            for row in recipients[:99]:
+                chat_id = row['chat_id']
+                title = await recipient_name(callback.bot, chat_id)
+                items.append((f'📨 {title}'[:100], f'ui:sendto:{location_id}:{chat_id}'))
+            items.append(('⬅️ До об’єкта', f'ui:object:{location_id}'))
+            await callback.message.answer('Оберіть отримувача графіка:' if recipients else 'Для об’єкта ще немає отримувачів.', reply_markup=buttons(items))
+        elif action == 'sendto' and len(parts) == 4 and parts[3].lstrip('-').isascii() and parts[3].lstrip('-').isdigit() and len(parts[3]) <= 21:
+            chat_id = int(parts[3])
+            if not any(row['chat_id'] == chat_id for row in recipients) or (chat_id > 0 and chat_id != ADMIN_ID and not await db.approved(pool, chat_id)):
+                await callback.message.answer('Отримувача не знайдено або його доступ відкликано.')
+                return
+            proxy = SimpleNamespace(text=f'/schedule {location_id}', from_user=callback.from_user, answer=callback.message.answer, bot=callback.bot)
+            try:
+                if await show_schedule(proxy, pool, schedules, target_chat_id=chat_id):
+                    await callback.message.answer('✅ Графік надіслано.')
+            except TelegramAPIError:
+                await callback.message.answer('Не вдалося надіслати графік. Перевірте доступ бота до чату або каналу.')
     elif action == 'objectsources' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
         location_id = int(parts[2])
         if not await db.get_location(pool, callback.from_user.id, location_id):
             await callback.message.answer('Об’єкт не знайдено.')
             return
-        await callback.message.answer('Оберіть джерело. Для об’єкта може бути активним одне джерело:', reply_markup=buttons([
+        source = await db.monitoring_source_status(pool, callback.from_user.id, location_id)
+        items = [
             ('📡 Zabbix: хост і тригер або елемент', f'zb:loc:{location_id}'),
             ('🏠 Home Assistant: сутність', f'ha:loc:{location_id}'),
-            ('🔌 SNMP: порт', f'sn:loc:{location_id}'),
-            ('🗂 Старий архів Zabbix', f'ui:zbxlog:{location_id}'),
-            ('⏹ Вимкнути моніторинг', f'zb:stop:{location_id}'),
-            ('⬅️ До об’єкта', f'ui:object:{location_id}')]))
+            ('🔌 SNMP: порт', f'sn:loc:{location_id}')]
+        if source:
+            items.append(('▶️ Відновити моніторинг', f'zb:resume:{location_id}') if source['paused'] else ('⏸ Призупинити моніторинг', f'zb:stop:{location_id}'))
+            items.append(('🗑 Видалити дані моніторингу', f'zb:delete:{location_id}'))
+        items.append(('⬅️ До об’єкта', f'ui:object:{location_id}'))
+        description = 'Моніторинг на паузі.' if source and source['paused'] else 'Моніторинг активний.' if source else 'Джерело ще не налаштовано.'
+        await callback.message.answer(f'{description}\nОберіть джерело. Для об’єкта може бути активним одне джерело:', reply_markup=buttons(items))
     elif action in ('objectrec', 'selfadd', 'selfremove') and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
         location_id, owner_id = int(parts[2]), callback.from_user.id
         if not await db.get_location(pool, owner_id, location_id):
@@ -813,11 +866,15 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
             items.append(('⚙️ Мої сповіщення', f'ui:notloc:{location_id}'))
         if owner_id == ADMIN_ID:
             items.append(('➕ Додати отримувача', f'adm:add:{location_id}'))
-            items.extend((f"👤 {row['chat_id']}", f"adm:target:{location_id}:{row['chat_id']}") for row in rows[:99])
+            for row in rows[:99]:
+                chat_id = row['chat_id']
+                items.append((f'⚙️ {await recipient_name(callback.bot, chat_id)}', f'adm:target:{location_id}:{chat_id}'))
         items.append(('⬅️ До об’єкта', f'ui:object:{location_id}'))
         description = 'Ви отримуєте сповіщення.' if personal else 'Ви не отримуєте сповіщення.'
         if owner_id != ADMIN_ID:
             description += '\nГрупи, канали та інших отримувачів додає адміністратор.'
+        elif rows:
+            description += '\nНатисніть ⚙️ біля отримувача, щоб налаштувати його сповіщення.'
         await callback.message.answer(f'🔔 Отримувачів: {len(rows)}.\n{description}', reply_markup=buttons(items))
     elif action == 'rename' and len(parts) == 2:
         rows = await db.list_locations(pool, callback.from_user.id)
@@ -831,33 +888,6 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
         await state.update_data(rename_location_id=location_id)
         await state.set_state(Form.location_rename)
         await callback.message.answer('Введіть нову назву об’єкта або «Скасувати».')
-    elif action == 'zbxevents':
-        rows = await db.list_locations(pool, callback.from_user.id)
-        await callback.message.answer("Оберіть об’єкт:" if rows else "Спочатку додайте об’єкт.",
-            reply_markup=buttons([(row['name'], f"ui:zbxlog:{row['id']}") for row in rows]) if rows else None)
-    elif action == 'zbxlog' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
-        location_id = int(parts[2])
-        if not await db.get_location(pool, callback.from_user.id, location_id):
-            await callback.message.answer("Об’єкт не знайдено.")
-            return
-        rows = await db.latest_zabbix_events(pool, callback.from_user.id, location_id)
-        items = await db.latest_zabbix_item_history(pool, callback.from_user.id, location_id)
-        if not rows and not items:
-            await callback.message.answer("Збережених подій Zabbix ще немає.")
-            return
-        lines = ["🗂 Старий архів Zabbix (більше не оновлюється):",
-                 "Події тригера самі по собі не підтверджують фактичний стан електромережі."]
-        for row in rows:
-            stamp = row['event_at'].astimezone(ZoneInfo('Europe/Kyiv')).strftime('%d.%m.%Y %H:%M:%S')
-            label = 'Проблема' if row['value'] == 1 else 'Стан тригера OK'
-            lines.append(f"{stamp} — {label} (хост {row['host_id']}, тригер {row['trigger_id']})")
-        if items:
-            lines.append("Показання елементів Zabbix:")
-            for row in items:
-                stamp = datetime.fromtimestamp(row['clock'], timezone.utc).astimezone(ZoneInfo('Europe/Kyiv')).strftime('%d.%m.%Y %H:%M:%S')
-                value = ' '.join(row['value'].split())[:80]
-                lines.append(f"{stamp} — {value} (хост {row['host_id']}, елемент {row['item_id']})")
-        await callback.message.answer('\n'.join(lines))
     elif action in ('notloc', 'notreport', 'notschedule', 'notactual') and len(parts) in (3, 4):
         raw_id = parts[2]
         if not raw_id.isascii() or not raw_id.isdigit() or len(raw_id) > 18:
@@ -869,7 +899,7 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
         rows = await db.list_recipients(pool, location_id)
         row = next((item for item in rows if item['chat_id'] == owner_id), None)
         if not row:
-            await callback.message.answer('Вас не додано до отримувачів. Зверніться до адміністратора.')
+            await callback.message.answer('Особисті сповіщення не налаштовано. Для налаштування чатів і каналів відкрийте «Отримувачі» в картці об’єкта.')
             return
         if action == 'notreport':
             if len(parts) != 4 or parts[3] not in ('day', 'month', 'year'):
@@ -944,30 +974,46 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
             await callback.message.answer("Об’єкт не знайдено.")
             return
         await state.update_data(location_id=location_id)
-        await callback.message.answer("Оберіть джерело графіка:", reply_markup=buttons([("Джерело 1", "ui:src:1"), ("Джерело 2", "ui:src:2")]))
-    elif action == 'src' and len(parts) == 3 and parts[2] in ('1', '2'):
+        await callback.message.answer("Оберіть джерело графіка:", reply_markup=buttons([("Джерело 1", "ui:src:1"), ("Джерело 2", "ui:src:2"), ("Alerts Energy", "ui:src:3")]))
+    elif action == 'src' and len(parts) == 3 and parts[2] in ('1', '2', '3'):
         context = await state.get_data()
         if not context.get('location_id') or not await db.get_location(pool, callback.from_user.id, context['location_id']):
             await callback.message.answer("Оберіть об’єкт у налаштуваннях.")
             return
         try:
-            data, _, stale = await schedules.get(URLS[int(parts[2]) - 1])
+            data, _, stale = await schedules.get(URLS[2] + 'overview' if parts[2] == '3' else URLS[int(parts[2]) - 1])
         except (aiohttp.ClientError, TimeoutError, ValueError):
             await callback.message.answer("Джерело графіків тимчасово недоступне.")
             return
-        regions = [(r['cpu'], r.get('name_ua') or r['cpu']) for r in data['regions'] if isinstance(r, dict) and isinstance(r.get('cpu'), str) and isinstance(r.get('schedule'), dict) and r['schedule']]
-        await state.update_data(source=int(parts[2]), regions=[r[0] for r in regions])
+        regions = [(r['cpu'], r.get('name_ua') or r['cpu']) for r in data['regions'] if isinstance(r, dict) and isinstance(r.get('cpu'), str) and (parts[2] == '3' or isinstance(r.get('schedule'), dict) and r['schedule'])]
+        await state.update_data(source=int(parts[2]), regions=[r[0] for r in regions], areas=[r[0] for r in regions] if parts[2] == '3' else [])
         await callback.message.answer(("⚠️ Дані можуть бути застарілими.\n" if stale else "") + "Оберіть регіон:" if regions else "Регіони недоступні.",
-            reply_markup=buttons([(name, f"ui:region:{i}") for i, (_, name) in enumerate(regions)]) if regions else None)
+            reply_markup=buttons([(name, f"ui:{'area' if parts[2] == '3' else 'region'}:{i}") for i, (_, name) in enumerate(regions)]) if regions else None)
+    elif action == 'area' and len(parts) == 3 and parts[2].isdigit():
+        context = await state.get_data()
+        index = int(parts[2])
+        if context.get('source') != 3 or not 0 <= index < len(context.get('areas', [])) or not await db.get_location(pool, callback.from_user.id, context.get('location_id')):
+            await callback.message.answer("Оберіть область повторно.")
+            return
+        area = context['areas'][index]
+        try:
+            data, _, stale = await schedules.get(schedule_url(3, area))
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            await callback.message.answer("Дані області тимчасово недоступні. Повторіть вибір пізніше.")
+            return
+        operators = [(r['cpu'], r['name_ua']) for r in data['regions'] if r.get('schedule')]
+        await state.update_data(regions=[r[0] for r in operators])
+        await callback.message.answer(("⚠️ Дані можуть бути застарілими.\n" if stale else "") + "Оберіть оператора:" if operators else "Оператори недоступні.",
+            reply_markup=buttons([(name, f"ui:region:{i}") for i, (_, name) in enumerate(operators)]) if operators else None)
     elif action == 'region' and len(parts) == 3 and parts[2].isdigit():
         context = await state.get_data()
         index = int(parts[2])
-        if not 0 <= index < len(context.get('regions', [])) or context.get('source') not in (1, 2):
+        if not 0 <= index < len(context.get('regions', [])) or context.get('source') not in (1, 2, 3):
             await callback.message.answer("Оберіть джерело повторно.")
             return
         region_id = context['regions'][index]
         try:
-            data, _, stale = await schedules.get(URLS[context['source'] - 1])
+            data, _, stale = await schedules.get(schedule_url(context['source'], region_id))
         except (aiohttp.ClientError, TimeoutError, ValueError):
             await callback.message.answer("Джерело графіків тимчасово недоступне.")
             return
@@ -980,11 +1026,11 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
     elif action == 'queue' and len(parts) == 3 and parts[2].isdigit():
         context = await state.get_data()
         index = int(parts[2])
-        if not 0 <= index < len(context.get('queues', [])) or context.get('source') not in (1, 2) or not context.get('region') or not context.get('location_id'):
+        if not 0 <= index < len(context.get('queues', [])) or context.get('source') not in (1, 2, 3) or not context.get('region') or not context.get('location_id'):
             await callback.message.answer("Оберіть чергу повторно.")
             return
         try:
-            data, _, stale = await schedules.get(URLS[context['source'] - 1])
+            data, _, stale = await schedules.get(schedule_url(context['source'], context['region']))
         except (aiohttp.ClientError, TimeoutError, ValueError):
             await callback.message.answer("Джерело графіків тимчасово недоступне.")
             return
@@ -1087,7 +1133,9 @@ async def admin_buttons(callback: CallbackQuery, state: FSMContext, pool):
             return
         rows = await db.list_recipients(pool, location_id)
         items = [("➕ Додати отримувача", f"adm:add:{location_id}")]
-        items.extend((f"👤 {row['chat_id']}", f"adm:target:{location_id}:{row['chat_id']}") for row in rows[:99])
+        for row in rows[:99]:
+            chat_id = row['chat_id']
+            items.append((f'⚙️ {await recipient_name(callback.bot, chat_id)}', f'adm:target:{location_id}:{chat_id}'))
         await callback.message.answer("Отримувачі об’єкта:", reply_markup=buttons(items))
     elif action in ('target', 'toggle', 'schedule', 'actual') and len(parts) in (4, 5):
         raw_location, raw_chat = parts[2], parts[3]
@@ -1119,7 +1167,9 @@ async def admin_buttons(callback: CallbackQuery, state: FSMContext, pool):
                       (f"{'✅' if row['actual_enabled'] else '⬜'} Фактичний стан", f"adm:actual:{location_id}:{chat_id}")])
         items.extend((f"{'🔘' if row['warning_minutes'] == minutes else '⚪'} За {minutes} хв", f"adm:schedule:{location_id}:{chat_id}:{minutes}") for minutes in (15, 30, 60))
         items.append(("🗑 Видалити отримувача", f"adm:del:{location_id}:{chat_id}"))
-        await callback.message.answer(f"Налаштування звітів для {chat_id}:", reply_markup=buttons(items))
+        items.append(('⬅️ До отримувачів', f'adm:loc:{location_id}'))
+        name = await recipient_name(callback.bot, chat_id)
+        await callback.message.answer(f"🔔 Сповіщення для {name}:", reply_markup=buttons(items))
     elif action == 'add' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
         if not await db.recipient_location(pool, int(parts[2])):
             await callback.message.answer("Об’єкт не знайдено.")
@@ -1240,7 +1290,10 @@ async def regions(message: Message, schedules) -> None:
     lines = ["Оберіть джерело та регіон для /queues НОМЕР ID_РЕГІОНУ:"]
     for index, url in enumerate(URLS, 1):
         try:
-            data, _, stale = await schedules.get(url)
+            data, _, stale = await schedules.get(url + 'overview' if index == 3 else url)
+            if index == 3:
+                lines.append('\nAlerts Energy: оберіть область у меню налаштувань.')
+                continue
             if stale:
                 lines.append(f"\nДжерело {index}: дані можуть бути застарілими")
             else:
@@ -1256,11 +1309,11 @@ async def regions(message: Message, schedules) -> None:
 @router.message(Command("queues"), F.chat.type == ChatType.PRIVATE)
 async def queues(message: Message, schedules) -> None:
     args = (message.text or "").split()
-    if len(args) != 3 or args[1] not in ("1", "2"):
+    if len(args) != 3 or args[1] not in ("1", "2", "3"):
         await message.answer("Формат: /queues НОМЕР_ДЖЕРЕЛА ID_РЕГІОНУ")
         return
     try:
-        data, _, stale = await schedules.get(URLS[int(args[1]) - 1])
+        data, _, stale = await schedules.get(schedule_url(int(args[1]), args[2]))
     except (aiohttp.ClientError, TimeoutError, ValueError):
         await message.answer("Джерело графіків тимчасово недоступне.")
         return
@@ -1276,11 +1329,11 @@ async def queues(message: Message, schedules) -> None:
 @router.message(Command("set_schedule"), F.chat.type == ChatType.PRIVATE)
 async def set_schedule(message: Message, pool, schedules) -> None:
     args = (message.text or "").split()
-    if len(args) != 5 or not args[1].isascii() or not args[1].isdigit() or len(args[1]) > 18 or args[2] not in ("1", "2"):
+    if len(args) != 5 or not args[1].isascii() or not args[1].isdigit() or len(args[1]) > 18 or args[2] not in ("1", "2", "3"):
         await message.answer("Формат: /set_schedule ID_ОБʼЄКТА НОМЕР_ДЖЕРЕЛА ID_РЕГІОНУ ЧЕРГА")
         return
     try:
-        data, _, stale = await schedules.get(URLS[int(args[2]) - 1])
+        data, _, stale = await schedules.get(schedule_url(int(args[2]), args[3]))
     except (aiohttp.ClientError, TimeoutError, ValueError):
         await message.answer("Джерело графіків тимчасово недоступне.")
         return
@@ -1295,7 +1348,7 @@ async def set_schedule(message: Message, pool, schedules) -> None:
 
 @router.message(Command("schedule"), F.chat.type == ChatType.PRIVATE)
 @router.message(F.text == "📅 Графік відключень", F.chat.type == ChatType.PRIVATE)
-async def show_schedule(message: Message, pool, schedules) -> None:
+async def show_schedule(message: Message, pool, schedules, target_chat_id=None) -> None:
     args = (message.text or "").split()
     if len(args) != 2 or not args[1].isascii() or not args[1].isdigit() or len(args[1]) > 18:
         await message.answer("Вкажіть об’єкт: /schedule ID. Список: /locations")
@@ -1304,14 +1357,14 @@ async def show_schedule(message: Message, pool, schedules) -> None:
     if not location:
         await message.answer("Об’єкт не знайдено.")
         return
-    if location['schedule_source'] not in (1, 2) or not location['region'] or not location['queue']:
+    if location['schedule_source'] not in (1, 2, 3) or not location['region'] or not location['queue']:
         await message.answer("Спочатку налаштуйте графік: /regions")
         return
     today = datetime.now(ZoneInfo("Europe/Kyiv")).date()
     days = (today, today + timedelta(days=1))
     results, details, notes = {}, [], {}
     try:
-        data, fetched, stale = await schedules.get(URLS[location['schedule_source'] - 1])
+        data, fetched, stale = await schedules.get(schedule_url(location['schedule_source'], location['region']))
     except (aiohttp.ClientError, TimeoutError, ValueError):
         details.append("⚠️ Джерело графіків недоступне. Збережені дані можуть бути застарілими.")
         for day in days:
@@ -1328,7 +1381,11 @@ async def show_schedule(message: Message, pool, schedules) -> None:
         results = {day: schedule_for(data, location['region'], location['queue'], day) for day in days}
     text = schedule_alerts.format_schedule_update(f"{location['name']} — черга {location['queue']}", today, results,
         heading='📅 ГРАФІК ВІДКЛЮЧЕНЬ', details=details, day_notes=notes)
-    await message.answer(text)
+    if target_chat_id is None:
+        await message.answer(text)
+    else:
+        await message.bot.send_message(target_chat_id, text)
+    return True
 
 
 @router.message(Command("status"), F.chat.type == ChatType.PRIVATE)

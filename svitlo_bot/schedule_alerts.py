@@ -8,7 +8,7 @@ from datetime import datetime, time, timedelta, timezone
 
 import aiohttp
 
-from .schedules import URLS, schedule_for
+from .schedules import schedule_for, schedule_url
 from .statistics import KYIV, day_bounds
 
 
@@ -188,19 +188,29 @@ async def refresh(pool, cache, now=None):
     today = now.astimezone(KYIV).date()
     locations = await pool.fetch("""SELECT l.id,l.name,l.schedule_source,l.region,l.queue FROM locations l
         LEFT JOIN users u ON u.id=l.owner_id WHERE (l.owner_id=174100936 OR u.approved=true)
-        AND l.schedule_source IN (1,2) AND l.region IS NOT NULL AND l.queue IS NOT NULL""")
+        AND l.schedule_source IN (1,2,3) AND l.region IS NOT NULL AND l.queue IS NOT NULL""")
     responses = {}
-    for source in {row['schedule_source'] for row in locations}:
+    urls = set()
+    for location in locations:
         try:
-            data, fetched, stale = await cache.get(URLS[source - 1])
+            urls.add(schedule_url(location['schedule_source'], location['region']))
+        except (IndexError, ValueError):
+            continue
+    for url in sorted(urls):
+        try:
+            data, fetched, stale = await cache.get(url)
             if not stale and data.get('date_today') == today.isoformat():
-                responses[source] = (data, fetched, cache.entries[URLS[source - 1]]['verified_at'])
+                responses[url] = (data, fetched, cache.entries[url]['verified_at'])
         except (aiohttp.ClientError, TimeoutError, ValueError):
             continue
     for location in locations:
-        if location['schedule_source'] not in responses:
+        try:
+            url = schedule_url(location['schedule_source'], location['region'])
+        except (IndexError, ValueError):
             continue
-        data, fetched, checked_at = responses[location['schedule_source']]
+        if url not in responses:
+            continue
+        data, fetched, checked_at = responses[url]
         yesterday = schedule_for(data, location['region'], location['queue'], today - timedelta(days=1))
         previous = yesterday['slots']['23:30'] if yesterday and yesterday['available'] and not yesterday['emergency'] else 'UNKNOWN'
         days = []
