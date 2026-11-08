@@ -6,12 +6,61 @@ from svitlo_bot import db
 
 @unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "TEST_DATABASE_URL is not set")
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_outage_message_uses_local_history_and_schedule(self):
+        import json
+        from datetime import datetime, time, timedelta, timezone
+        from svitlo_bot.statistics import KYIV
+
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id = 100019, None
+        try:
+            await db.request_access(pool, owner, 'outage_test')
+            await db.set_approval(pool, owner, True)
+            await db.add_location(pool, owner, 'Будинок')
+            location_id = (await db.list_locations(pool, owner))[-1]['id']
+            await db.add_self_recipient(pool, owner, location_id)
+            await db.set_schedule(pool, owner, location_id, 1, 'kyiv', '1.1')
+            now = datetime.now(timezone.utc)
+            day = now.astimezone(KYIV).date()
+            instant = datetime.combine(day, time(12, 15), KYIV).astimezone(timezone.utc)
+            slots = {f'{hour:02d}:{minute:02d}': 'OFF' if 12 <= hour < 14 else 'ON'
+                     for hour in range(24) for minute in (0, 30)}
+            content = json.dumps({'schedule': {'available': True, 'emergency': False, 'slots': slots}})
+            await pool.execute('''INSERT INTO schedule_versions
+                (location_id,day,source,region,queue,fingerprint,revision,content,checked_at,fetched_at)
+                VALUES($1,$2,1,'kyiv','1.1','test',1,$3::jsonb,$4,$4)''', location_id, day, content, now)
+            start = instant - timedelta(minutes=27)
+            await db.record_observation(pool, owner, location_id, 'off-before', 'homeassistant', '', 'OFF', start - timedelta(minutes=30), start)
+            await db.record_observation(pool, owner, location_id, 'on', 'homeassistant', '', 'ON', start, instant + timedelta(minutes=1))
+            await db.record_observation(pool, owner, location_id, 'off', 'homeassistant', '', 'OFF', instant, instant + timedelta(minutes=1))
+            text = await pool.fetchval("SELECT text FROM notification_queue WHERE location_id=$1 AND event_key='off'", location_id)
+            self.assertTrue(text.startswith('🔴 Електропостачання зникло.\n📍 Будинок\n\n🕑 Світло було: 27 хв'))
+            self.assertIn('Світло було: 27 хв', text)
+            self.assertIn('⚠️ Планове відключення відповідає графіку', text)
+            self.assertIn('🟢 14:00–24:00', text)
+            self.assertIn('📍 Будинок', text)
+            restored_at = instant + timedelta(minutes=27)
+            await pool.execute("UPDATE observations SET valid_until=$1 WHERE location_id=$2 AND event_key='off'", restored_at, location_id)
+            await db.record_observation(pool, owner, location_id, 'restored', 'homeassistant', '', 'ON', restored_at, restored_at + timedelta(minutes=1))
+            text = await pool.fetchval("SELECT text FROM notification_queue WHERE location_id=$1 AND event_key='restored'", location_id)
+            self.assertTrue(text.startswith('🟢 Електропостачання відновлено.\n📍 Будинок\n\n🕑 Світла не було: 27 хв'))
+            self.assertIn('⚠️ Включення не відповідає графіку.', text)
+            self.assertIn('📅 Наступне вимкнення:', text)
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
     async def test_migrations_and_owner_isolation(self):
         dsn = os.environ["TEST_DATABASE_URL"]
         pool = await db.connect(dsn)
         try:
             await db.add_location(pool, 100001, "Тестова квартира")
             row = (await db.list_locations(pool, 100001))[-1]
+            self.assertFalse(await db.list_recipients(pool, row['id']))
+            await db.add_self_recipient(pool, 100002, row['id'])
+            self.assertFalse(await db.list_recipients(pool, row['id']))
             self.assertTrue(await db.set_schedule(pool, 100001, row["id"], 1, "kyiv", "1.1"))
             self.assertFalse(await db.set_schedule(pool, 100002, row["id"], 2, "other", "2.1"))
             self.assertIsNone(await db.get_location(pool, 100002, row["id"]))
@@ -75,6 +124,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await db.set_approval(pool, owner, True))
             await db.add_location(pool, owner, "Тест сповіщень")
             location_id = (await db.list_locations(pool, owner))[-1]["id"]
+            self.assertFalse(await db.list_recipients(pool, location_id))
+            await db.add_self_recipient(pool, owner, location_id)
             await db.add_recipient(pool, location_id, chat)
             now = datetime.now(timezone.utc)
             await db.record_observation(pool, owner, location_id, "one", "homeassistant", "grid", "ON", now, now + timedelta(minutes=3))
@@ -89,8 +140,10 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await db.record_observation(pool, owner, location_id, "three", "homeassistant", "grid", "ON", now + timedelta(seconds=2), now + timedelta(minutes=3))
             await db.remove_recipient(pool, location_id, chat)
             self.assertTrue(await deliver_one(pool, bot))
-            self.assertTrue(await deliver_one(pool, bot))
+            self.assertFalse(await deliver_one(pool, bot))
             self.assertEqual(bot.send_message.await_count, 3)
+            await db.add_recipient(pool, location_id, chat)
+            self.assertFalse(await deliver_one(pool, bot))
             await db.set_approval(pool, owner, False)
             await db.record_observation(pool, owner, location_id, "four", "homeassistant", "not_connected", "OFF", now + timedelta(seconds=3), now + timedelta(minutes=3))
             self.assertEqual(await pool.fetchval("SELECT count(*) FROM notification_queue WHERE location_id=$1", location_id), 4)
@@ -143,6 +196,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await db.set_approval(pool, owner, True)
             await db.add_location(pool, owner, 'Тест')
             location_id = (await db.list_locations(pool, owner))[-1]['id']
+            await db.add_self_recipient(pool, owner, location_id)
             await db.add_recipient(pool, location_id, chat)
             now = datetime.now(timezone.utc)
             async def observe(key, state, offset):
@@ -243,6 +297,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await db.set_approval(pool, owner, True)
             await db.add_location(pool, owner, 'Звіт')
             location_id = (await db.list_locations(pool, owner))[-1]['id']
+            await db.add_self_recipient(pool, owner, location_id)
             await pool.execute('UPDATE users SET approved_at=$2 WHERE id=$1', owner, start - timedelta(days=1))
             await pool.execute('UPDATE recipients SET daily_since=$2, monthly_since=$2, yearly_since=$2 WHERE location_id=$1', location_id, start - timedelta(days=1))
             await pool.execute("UPDATE scheduler_state SET last_check=$1 WHERE name='reports'", start)
@@ -292,6 +347,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         try:
             await db.add_location(pool, owner, 'Графік')
             location_id = (await db.list_locations(pool, owner))[-1]['id']
+            await db.add_self_recipient(pool, owner, location_id)
             await db.set_schedule(pool, owner, location_id, 1, 'kyiv', '1.1')
             location = await pool.fetchrow('SELECT id,name,schedule_source,region,queue FROM locations WHERE id=$1', location_id)
             now = datetime.now(timezone.utc)
@@ -308,10 +364,10 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1 AND NOT abandoned', location_id), 3)
             await pool.execute("UPDATE notification_queue SET abandoned=true WHERE location_id=$1 AND schedule_deadline IS NULL", location_id)
             warning_id = await pool.fetchval('SELECT id FROM notification_queue WHERE location_id=$1 AND NOT abandoned AND schedule_deadline IS NOT NULL ORDER BY id LIMIT 1', location_id)
-            await pool.execute('UPDATE notification_queue SET next_attempt=now() WHERE id=$1', warning_id)
+            await pool.execute("UPDATE notification_queue SET next_attempt=now(), schedule_deadline=now()+interval '7 minutes' WHERE id=$1", warning_id)
             bot = AsyncMock()
             self.assertTrue(await deliver_one(pool, bot))
-            self.assertIn('За графіком', bot.send_message.await_args.args[1])
+            self.assertIn('🔌 Через 7 хвилин відключення електроенергії за графіком.', bot.send_message.await_args.args[1])
             await db.set_schedule(pool, owner, location_id, 1, 'other', '1.1')
             await pool.execute('UPDATE notification_queue SET next_attempt=now() WHERE location_id=$1 AND NOT delivered AND NOT abandoned', location_id)
             self.assertTrue(await deliver_one(pool, bot))
@@ -319,6 +375,56 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         finally:
             if location_id is not None:
                 await pool.execute('DELETE FROM locations WHERE id=$1 AND owner_id=$2', location_id, owner)
+            await pool.close()
+
+    async def test_combined_schedule_update_is_sent_once_and_replaced(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+        from svitlo_bot.schedule_alerts import update_days
+        from svitlo_bot.notifications import deliver_one
+        from svitlo_bot.statistics import KYIV
+
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id = 174100936, None
+        try:
+            await db.add_location(pool, owner, 'Дім')
+            location_id = (await db.list_locations(pool, owner))[-1]['id']
+            await db.add_self_recipient(pool, owner, location_id)
+            await db.set_schedule(pool, owner, location_id, 1, 'kyiv', '1.1')
+            location = await pool.fetchrow('SELECT id,name,schedule_source,region,queue FROM locations WHERE id=$1', location_id)
+            now = datetime.now(timezone.utc)
+            today = now.astimezone(KYIV).date()
+            tomorrow = today + timedelta(days=1)
+            all_on = {f'{h:02d}:{m:02d}': 'ON' for h in range(24) for m in (0, 30)}
+            def result(day, slots):
+                return {'date': day.isoformat(), 'available': True, 'emergency': False, 'slots': slots}
+            await update_days(pool, location, [(today, result(today, all_on), 'ON'), (tomorrow, result(tomorrow, all_on), 'ON')], now, now)
+            await pool.execute('UPDATE notification_queue SET abandoned=true WHERE location_id=$1', location_id)
+            changed = {key: 'OFF' for key in all_on}
+            await update_days(pool, location, [(today, result(today, changed), 'ON'), (tomorrow, result(tomorrow, changed), 'OFF')], now, now)
+            queued = await pool.fetch("SELECT id,text FROM notification_queue WHERE location_id=$1 AND schedule_day IS NOT NULL AND schedule_deadline IS NULL AND NOT abandoned", location_id)
+            self.assertEqual(len(queued), 1)
+            self.assertIn('СЬОГОДНІ', queued[0]['text'])
+            self.assertIn('ЗАВТРА', queued[0]['text'])
+            self.assertIn('Без світла 24 год', queued[0]['text'])
+            previous_id = queued[0]['id']
+            await update_days(pool, location, [(today, result(today, changed), 'OFF'), (tomorrow, result(tomorrow, changed), 'OFF')], now, now)
+            row = await pool.fetchrow('SELECT abandoned,schedule_revision FROM notification_queue WHERE id=$1', previous_id)
+            self.assertFalse(row['abandoned'])
+            self.assertEqual(row['schedule_revision'], await pool.fetchval('SELECT revision FROM schedule_versions WHERE location_id=$1 AND day=$2', location_id, today))
+            await update_days(pool, location, [(today, result(today, changed), 'OFF'), (tomorrow, result(tomorrow, all_on), 'OFF')], now, now)
+            self.assertTrue(await pool.fetchval('SELECT abandoned FROM notification_queue WHERE id=$1', previous_id))
+            queued = await pool.fetch("SELECT id,text FROM notification_queue WHERE location_id=$1 AND schedule_day IS NOT NULL AND schedule_deadline IS NULL AND NOT abandoned", location_id)
+            self.assertEqual(len(queued), 1)
+            self.assertIn('Зі світлом 24 год', queued[0]['text'])
+            await pool.execute("UPDATE notification_queue SET next_attempt=now()+interval '1 day' WHERE location_id=$1 AND schedule_deadline IS NOT NULL", location_id)
+            bot = AsyncMock()
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertIn('ОНОВЛЕННЯ ГРАФІКА', bot.send_message.await_args.args[1])
+            self.assertIn('ЗАВТРА', bot.send_message.await_args.args[1])
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
             await pool.close()
 
     async def test_schedule_warning_preference_and_stale_data(self):
@@ -333,6 +439,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         try:
             await db.add_location(pool, owner, 'Тест оповіщення')
             location_id = (await db.list_locations(pool, owner))[-1]['id']
+            await db.add_self_recipient(pool, owner, location_id)
             await db.set_schedule(pool, owner, location_id, 1, 'kyiv', '1.1')
             location = await pool.fetchrow('SELECT id,name,schedule_source,region,queue FROM locations WHERE id=$1', location_id)
             now = datetime.now(timezone.utc)

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import BufferedInputFile
 
-from . import db, reports
+from . import db, reports, schedule_alerts
 from .monitoring import power_intervals
 from .statistics import calculate
 
@@ -15,7 +15,7 @@ async def deliver_one(pool, bot):
     async with pool.acquire() as conn:
         async with conn.transaction():
             row = await conn.fetchrow("""
-                SELECT q.id, q.chat_id, q.text, q.attempts, q.report_kind, q.report_due, q.image, l.name,
+                SELECT q.id, q.chat_id, q.event_key, q.text, q.attempts, q.report_kind, q.report_due, q.image, l.name,
                        q.schedule_day, q.schedule_revision, q.schedule_deadline,
                        (CASE WHEN q.schedule_deadline IS NULL THEN r.schedule_updates
                              ELSE r.schedule_warnings AND r.schedule_generation=q.schedule_recipient_generation END) AS schedule_allowed,
@@ -46,6 +46,14 @@ async def deliver_one(pool, bot):
                 await conn.execute("UPDATE notification_queue SET next_attempt=now()+interval '60 seconds' WHERE id=$1", row['id'])
                 return True
             text, image = row['text'], row['image']
+            if row['schedule_deadline'] and ':warning:' in row['event_key']:
+                now = datetime.now(timezone.utc)
+                if row['schedule_deadline'] <= now:
+                    await conn.execute('UPDATE notification_queue SET abandoned=true WHERE id=$1', row['id'])
+                    return True
+                parts = row['event_key'].rsplit(':', 2)
+                if len(parts) == 3 and parts[1] in ('ON', 'OFF') and parts[2].startswith('g') and parts[2][1:].isdigit():
+                    text = schedule_alerts.warning_message(row['name'], parts[1], row['schedule_deadline'], now)
             if row['report_kind'] and image is None:
                 start, end, boundaries, labels = reports.period(row['report_kind'], row['report_due'], previous=True)
                 # The connection is already holding the job lock, so use it for the consistent read.

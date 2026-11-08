@@ -1,6 +1,17 @@
 import logging
 import asyncpg
 
+from . import power_alerts
+
+POWER_MESSAGES = {
+    ('ON', 'OFF'): '🔴 Електропостачання зникло.',
+    ('OFF', 'ON'): '🟢 Електропостачання відновлено.',
+    ('ON', 'UNKNOWN'): '⚠️ Стан електропостачання невідомий.',
+    ('OFF', 'UNKNOWN'): '⚠️ Стан електропостачання невідомий.',
+    ('UNKNOWN', 'ON'): '🟢 Зв’язок відновлено. Світло є.',
+    ('UNKNOWN', 'OFF'): '🔴 Зв’язок відновлено. Світла немає.',
+}
+
 
 async def connect(dsn: str) -> asyncpg.Pool:
     pool = await asyncpg.create_pool(dsn)
@@ -58,7 +69,6 @@ async def connect(dsn: str) -> asyncpg.Pool:
                             abandoned boolean NOT NULL DEFAULT false,
                             UNIQUE (location_id, event_key, chat_id)
                         );
-                        INSERT INTO recipients(location_id, chat_id) SELECT id, owner_id FROM locations ON CONFLICT DO NOTHING
                     """)
                     await conn.execute("INSERT INTO schema_migrations(version) VALUES (4)")
                 if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 5)"):
@@ -165,9 +175,8 @@ async def connect(dsn: str) -> asyncpg.Pool:
     return pool
 
 
-async def add_location(pool: asyncpg.Pool, owner_id: int, name: str) -> None:
-    await pool.execute("""WITH added AS (INSERT INTO locations(owner_id, name) VALUES($1, $2) RETURNING id, owner_id)
-                          INSERT INTO recipients(location_id, chat_id) SELECT id, owner_id FROM added""", owner_id, name)
+async def add_location(pool: asyncpg.Pool, owner_id: int, name: str) -> int:
+    return await pool.fetchval('INSERT INTO locations(owner_id, name) VALUES($1, $2) RETURNING id', owner_id, name)
 
 
 async def list_locations(pool: asyncpg.Pool, owner_id: int) -> list[str]:
@@ -209,27 +218,24 @@ async def record_observation(pool, owner_id, location_id, event_key, source, raw
                 return False
             if previous and observed_at > previous['observed_at']:
                 old = previous['state'] if previous['valid_until'] >= observed_at else 'UNKNOWN'
-                texts = {
-                    ('ON', 'OFF'): '🔴 Електропостачання зникло.',
-                    ('OFF', 'ON'): '🟢 Електропостачання відновлено.',
-                    ('ON', 'UNKNOWN'): '⚠️ Стан електропостачання невідомий.',
-                    ('OFF', 'UNKNOWN'): '⚠️ Стан електропостачання невідомий.',
-                    ('UNKNOWN', 'ON'): '🟢 Зв’язок відновлено. Світло є.',
-                    ('UNKNOWN', 'OFF'): '🔴 Зв’язок відновлено. Світла немає.',
-                }
-                text = texts.get((old, state))
+                text = POWER_MESSAGES.get((old, state))
                 if text:
+                    is_power_change = (old, state) in (('ON', 'OFF'), ('OFF', 'ON'))
+                    if is_power_change:
+                        text = await power_alerts.outage_context(conn, location_id, observed_at, state)
                     logging.warning('Стан моніторингу об’єкта %s: %s → %s', location_id, old, state)
                     await conn.execute("""
                         INSERT INTO notification_queue(location_id,event_key,chat_id,text,actual_generation)
-                        SELECT l.id, $2, r.chat_id, $3 || E'\\n📍 ' || l.name, r.actual_generation
+                        SELECT l.id, $2, r.chat_id,
+                            CASE WHEN $4 THEN $5 || E'\\n📍 ' || l.name || E'\\n\\n' || $3
+                                 ELSE $3 || E'\\n📍 ' || l.name END, r.actual_generation
                         FROM locations l JOIN recipients r ON r.location_id=l.id
                         LEFT JOIN users u ON u.id=r.chat_id
                         LEFT JOIN users owner ON owner.id=l.owner_id
                         WHERE l.id=$1 AND r.actual_enabled AND (l.owner_id=174100936 OR owner.approved=true)
                           AND (r.chat_id < 0 OR r.chat_id=174100936 OR u.approved=true)
                         ON CONFLICT DO NOTHING
-                    """, location_id, event_key, text)
+                    """, location_id, event_key, text, is_power_change, POWER_MESSAGES[(old, state)])
             return True
 
 
@@ -287,6 +293,13 @@ async def add_recipient(pool, location_id, chat_id):
         SELECT id, $2 FROM locations WHERE id=$1 ON CONFLICT DO NOTHING""", location_id, chat_id)
 
 
+async def add_self_recipient(pool, owner_id, location_id):
+    return await pool.execute("""INSERT INTO recipients(location_id,chat_id)
+        SELECT l.id,l.owner_id FROM locations l LEFT JOIN users u ON u.id=l.owner_id
+        WHERE l.id=$1 AND l.owner_id=$2 AND (l.owner_id=174100936 OR u.approved=true)
+        ON CONFLICT DO NOTHING""", location_id, owner_id)
+
+
 async def recipient_location(pool, location_id):
     return await pool.fetchrow("SELECT id, owner_id, name FROM locations WHERE id=$1", location_id)
 
@@ -315,7 +328,13 @@ async def change_schedule_preference(pool, location_id, chat_id, preference):
 
 
 async def remove_recipient(pool, location_id, chat_id):
-    return await pool.execute("DELETE FROM recipients WHERE location_id=$1 AND chat_id=$2", location_id, chat_id) == "DELETE 1"
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute('SELECT pg_advisory_xact_lock($1)', location_id)
+            removed = await conn.execute('DELETE FROM recipients WHERE location_id=$1 AND chat_id=$2', location_id, chat_id) == 'DELETE 1'
+            if removed:
+                await conn.execute('UPDATE notification_queue SET abandoned=true WHERE location_id=$1 AND chat_id=$2 AND NOT delivered AND NOT abandoned', location_id, chat_id)
+            return removed
 
 
 async def set_monitoring_source(pool, owner_id, location_id, kind, settings, secret):

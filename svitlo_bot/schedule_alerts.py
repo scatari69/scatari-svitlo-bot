@@ -3,12 +3,13 @@
 import asyncio
 import hashlib
 import json
+import math
 from datetime import datetime, time, timedelta, timezone
 
 import aiohttp
 
 from .schedules import URLS, schedule_for
-from .statistics import KYIV
+from .statistics import KYIV, day_bounds
 
 
 def local_time(day, label):
@@ -34,56 +35,136 @@ def transitions(day, result, previous_state):
     return changes
 
 
-def important_change(old, new, day, now):
+def important_change(old, new):
     if old['available'] != new['available'] or old['emergency'] != new['emergency']:
         return True
-    local_now = now.astimezone(KYIV)
-    cutoff = local_now.strftime('%H:00' if local_now.minute < 30 else '%H:30') if day == local_now.date() else '00:00'
-    return any(old['slots'].get(label) != state for label, state in new['slots'].items() if label >= cutoff)
+    return old['slots'] != new['slots']
+
+
+def duration(minutes):
+    hours, minutes = divmod(minutes, 60)
+    return ' '.join(part for part in (f'{hours} год' if hours else '', f'{minutes} хв' if minutes else '') if part) or '0 хв'
+
+
+def warning_message(name, state, instant, now=None):
+    minutes = max(1, math.ceil((instant - (now or datetime.now(timezone.utc))).total_seconds() / 60))
+    word = 'хвилин' if 11 <= minutes % 100 <= 14 else 'хвилину' if minutes % 10 == 1 else 'хвилини' if 2 <= minutes % 10 <= 4 else 'хвилин'
+    label = 'відключення електроенергії' if state == 'OFF' else 'відновлення електропостачання'
+    return f'🔌 Через {minutes} {word} {label} за графіком.\n📍 {name}'
+
+
+def format_schedule_day(day, label, result):
+    header = f'📅 {label} ({day:%d.%m.%Y})'
+    if not result:
+        return header + '\n⚪ Дані графіка відсутні.'
+    if result['emergency']:
+        return '⚠️ Аварійні відключення, графік може не діяти.'
+    if not result['available']:
+        return header + '\n⚪ Графік не опубліковано.'
+    slots = list(result['slots'].items())
+    totals = {state: sum(30 for _, value in slots if value == state) for state in ('ON', 'OFF', 'UNKNOWN')}
+    header += f"\n❌ Без світла {duration(totals['OFF'])}\n💡 Зі світлом {duration(totals['ON'])}"
+    if totals['UNKNOWN']:
+        header += f"\n⚪ Немає даних {duration(totals['UNKNOWN'])}"
+    lines = [header, '']
+    if day_bounds(day)[1] - day_bounds(day)[0] != timedelta(days=1):
+        lines.append('⚠️ Перехід часу: тривалість наведено за місцевими позначками графіка.')
+    first, state = slots[0]
+    start_index = 0
+    for index, (boundary, new_state) in enumerate(slots[1:] + [('00:00', None)], 1):
+        if new_state != state:
+            icon = {'ON': '🟢', 'OFF': '🔴', 'UNKNOWN': '⚪'}[state]
+            suffix = ' — немає даних' if state == 'UNKNOWN' else ''
+            lines.append(f'{icon} {first} ━ {boundary} ({duration((index - start_index) * 30)}){suffix}')
+            first, state, start_index = boundary, new_state, index
+    return '\n'.join(lines)
+
+
+def format_schedule_update(name, today, results, heading='❗️ ОНОВЛЕННЯ ГРАФІКА', details=(), day_notes=None):
+    day_notes = day_notes or {}
+    current_result = results.get(today)
+    emergency = bool(current_result and current_result['emergency'])
+    parts = ([heading] if not emergency else []) + [f'📍 {name}']
+    parts.extend(details)
+    current = format_schedule_day(today, 'СЬОГОДНІ', current_result)
+    if today in day_notes:
+        current += '\n' + day_notes[today]
+    parts.append(current)
+    tomorrow = today + timedelta(days=1)
+    next_day = results.get(tomorrow)
+    if next_day and (next_day['available'] or next_day['emergency']) and not (emergency and next_day['emergency']):
+        following = format_schedule_day(tomorrow, 'ЗАВТРА', next_day)
+        if tomorrow in day_notes:
+            following += '\n' + day_notes[tomorrow]
+        parts.append(following)
+    return '\n\n'.join(parts)
 
 
 async def update_day(pool, location, day, result, previous_state, fetched_at, now, checked_at=None):
-    content = {'schedule': result, 'previous_state': previous_state}
-    encoded = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-    fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
+    await update_days(pool, location, [(day, result, previous_state)], fetched_at, now, checked_at)
+
+
+async def update_days(pool, location, days, fetched_at, now, checked_at=None):
+    if not days:
+        return
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute('SELECT pg_advisory_xact_lock($1)', location['id'])
             current = await conn.fetchrow('SELECT schedule_source, region, queue FROM locations WHERE id=$1', location['id'])
             if not current or (current['schedule_source'], current['region'], current['queue']) != (location['schedule_source'], location['region'], location['queue']):
                 return
-            old = await conn.fetchrow('SELECT * FROM schedule_versions WHERE location_id=$1 AND day=$2 FOR UPDATE', location['id'], day)
-            changed = not old or old['fingerprint'] != fingerprint or (old['source'], old['region'], old['queue']) != (location['schedule_source'], location['region'], location['queue'])
-            revision = (old['revision'] + 1 if old else 1) if changed else old['revision']
-            await conn.execute("""
-                INSERT INTO schedule_versions(location_id,day,source,region,queue,fingerprint,revision,content,checked_at,fetched_at)
-                VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10)
-                ON CONFLICT(location_id,day) DO UPDATE SET source=EXCLUDED.source,region=EXCLUDED.region,queue=EXCLUDED.queue,
-                    fingerprint=EXCLUDED.fingerprint,revision=EXCLUDED.revision,content=EXCLUDED.content,
-                    checked_at=EXCLUDED.checked_at,fetched_at=EXCLUDED.fetched_at
-            """, location['id'], day, location['schedule_source'], location['region'], location['queue'], fingerprint, revision, encoded, checked_at or now, fetched_at)
-            if changed:
+            updates = []
+            revisions = {}
+            for day, result, previous_state in days:
+                revision, notify = await _update_day(conn, location, day, result, previous_state, fetched_at, now, checked_at)
+                revisions[day] = revision
+                if notify:
+                    updates.append((day, revision))
+            if updates:
                 await conn.execute("""UPDATE notification_queue SET abandoned=true
-                    WHERE location_id=$1 AND schedule_day=$2 AND NOT delivered AND NOT abandoned""", location['id'], day)
-                old_content = json.loads(old['content']) if old and isinstance(old['content'], str) else old['content'] if old else None
-                publish = (day > now.astimezone(KYIV).date() and result['available'] and not result['emergency']
-                           and (not old_content or not old_content['schedule']['available']))
-                modified = old_content and important_change(old_content['schedule'], result, day, now)
-                if publish or modified:
-                    text = (f"📅 Опубліковано графік на {day:%d.%m.%Y}." if publish else f"📅 Графік на {day:%d.%m.%Y} змінено.")
-                    if result['emergency']:
-                        text += " ⚠️ Аварійні відключення; графік може не діяти."
-                    elif not result['available']:
-                        text += " Актуальні дані недоступні."
-                    await queue_for_recipients(conn, location, day, revision, f'change:{revision}', text + f"\n📍 {location['name']}", now, None)
-            for instant, state in transitions(day, result, previous_state):
-                if instant <= now:
-                    continue
-                label = 'відключення' if state == 'OFF' else 'відновлення електропостачання'
-                when = instant.astimezone(KYIV).strftime('%d.%m.%Y о %H:%M')
-                text = f"⏰ За графіком {label}: {when}.\n📍 {location['name']}\nФактичний стан може відрізнятися."
-                await queue_for_recipients(conn, location, day, revision, f"warning:{revision}:{instant.isoformat()}:{state}", text,
-                                           now, instant)
+                    WHERE location_id=$1 AND schedule_day IS NOT NULL AND schedule_deadline IS NULL
+                      AND NOT delivered AND NOT abandoned""", location['id'])
+                today = now.astimezone(KYIV).date()
+                results = {day: result for day, result, _ in days}
+                anchor = today if today in revisions else updates[0][0]
+                event_day, event_revision = updates[-1]
+                text = format_schedule_update(location['name'], today, results)
+                await queue_for_recipients(conn, location, anchor, revisions[anchor], f'change:{event_day}:{event_revision}', text, now, None)
+
+
+async def _update_day(conn, location, day, result, previous_state, fetched_at, now, checked_at):
+    content = {'schedule': result, 'previous_state': previous_state}
+    encoded = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
+    old = await conn.fetchrow('SELECT * FROM schedule_versions WHERE location_id=$1 AND day=$2 FOR UPDATE', location['id'], day)
+    changed = not old or old['fingerprint'] != fingerprint or (old['source'], old['region'], old['queue']) != (location['schedule_source'], location['region'], location['queue'])
+    revision = (old['revision'] + 1 if old else 1) if changed else old['revision']
+    await conn.execute("""
+        INSERT INTO schedule_versions(location_id,day,source,region,queue,fingerprint,revision,content,checked_at,fetched_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10)
+        ON CONFLICT(location_id,day) DO UPDATE SET source=EXCLUDED.source,region=EXCLUDED.region,queue=EXCLUDED.queue,
+            fingerprint=EXCLUDED.fingerprint,revision=EXCLUDED.revision,content=EXCLUDED.content,
+            checked_at=EXCLUDED.checked_at,fetched_at=EXCLUDED.fetched_at
+    """, location['id'], day, location['schedule_source'], location['region'], location['queue'], fingerprint, revision, encoded, checked_at or now, fetched_at)
+    notify = False
+    if changed:
+        await conn.execute("""UPDATE notification_queue SET abandoned=true
+            WHERE location_id=$1 AND schedule_day=$2 AND schedule_deadline IS NOT NULL
+              AND NOT delivered AND NOT abandoned""", location['id'], day)
+        old_content = json.loads(old['content']) if old and isinstance(old['content'], str) else old['content'] if old else None
+        publish = (day > now.astimezone(KYIV).date() and result['available'] and not result['emergency']
+                   and (not old_content or not old_content['schedule']['available']))
+        notify = bool(publish or (old_content and important_change(old_content['schedule'], result)))
+        if not notify:
+            await conn.execute("""UPDATE notification_queue SET schedule_revision=$3
+                WHERE location_id=$1 AND schedule_day=$2 AND schedule_deadline IS NULL
+                  AND NOT delivered AND NOT abandoned""", location['id'], day, revision)
+    for instant, state in transitions(day, result, previous_state):
+        if instant <= now:
+            continue
+        text = warning_message(location['name'], state, instant, now)
+        await queue_for_recipients(conn, location, day, revision, f"warning:{revision}:{instant.isoformat()}:{state}", text, now, instant)
+    return revision, notify
 
 
 async def queue_for_recipients(conn, location, day, revision, suffix, text, due, deadline):
@@ -122,12 +203,14 @@ async def refresh(pool, cache, now=None):
         data, fetched, checked_at = responses[location['schedule_source']]
         yesterday = schedule_for(data, location['region'], location['queue'], today - timedelta(days=1))
         previous = yesterday['slots']['23:30'] if yesterday and yesterday['available'] and not yesterday['emergency'] else 'UNKNOWN'
+        days = []
         for day in (today, today + timedelta(days=1)):
             result = schedule_for(data, location['region'], location['queue'], day)
             if result is None:
                 break
-            await update_day(pool, location, day, result, previous, fetched, now, checked_at)
+            days.append((day, result, previous))
             previous = result['slots']['23:30'] if result['available'] and not result['emergency'] else 'UNKNOWN'
+        await update_days(pool, location, days, fetched, now, checked_at)
 
 
 async def run(pool, cache):

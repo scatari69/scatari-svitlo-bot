@@ -1,9 +1,7 @@
 import unittest
 from unittest.mock import AsyncMock
 
-from svitlo_bot.__main__ import AccessControl, CallbackAccess, add, add_recipient, admin_buttons, locations, set_schedule, show_schedule, show_status, format_day, user_buttons
-from svitlo_bot.schedules import schedule_for
-from datetime import date
+from svitlo_bot.__main__ import AccessControl, CallbackAccess, add, add_recipient, admin_buttons, locations, set_schedule, show_schedule, show_status, user_buttons
 from svitlo_bot import db
 
 
@@ -13,7 +11,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         message.text = "/add   "
         pool = AsyncMock()
         await add(message, pool)
-        pool.execute.assert_not_awaited()
+        pool.fetchval.assert_not_awaited()
         message.answer.assert_awaited_once()
 
     async def test_unapproved_user_cannot_run_commands(self):
@@ -135,6 +133,39 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await admin_buttons(callback, AsyncMock(), object())
         snapshot.assert_not_awaited()
 
+    async def test_only_admin_can_send_test_notifications(self):
+        callback = AsyncMock()
+        callback.from_user.id = 777
+        callback.data = 'adm:test:power_off'
+        await admin_buttons(callback, AsyncMock(), AsyncMock())
+        callback.message.answer.assert_not_awaited()
+        callback.message.answer_photo.assert_not_awaited()
+        self.assertTrue(callback.answer.await_args.kwargs['show_alert'])
+
+    async def test_each_test_notification_is_marked_and_uses_no_database(self):
+        callback = AsyncMock()
+        callback.from_user.id = 174100936
+        callback.data = 'adm:tests'
+        pool = AsyncMock()
+        await admin_buttons(callback, AsyncMock(), pool)
+        keyboard = callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard
+        actions = [row[0].callback_data for row in keyboard]
+        self.assertEqual(len(actions), 13)
+        for action in actions:
+            callback.data = action
+            callback.message.answer.reset_mock()
+            callback.message.answer_photo.reset_mock()
+            await admin_buttons(callback, AsyncMock(), pool)
+            if action.startswith('adm:test:report_'):
+                callback.message.answer_photo.assert_awaited_once()
+                self.assertIn('ТЕСТОВЕ ПОВІДОМЛЕННЯ', callback.message.answer_photo.await_args.kwargs['caption'])
+            else:
+                callback.message.answer.assert_awaited_once()
+                self.assertIn('ТЕСТОВЕ ПОВІДОМЛЕННЯ', callback.message.answer.await_args.args[0])
+        pool.assert_not_awaited()
+        pool.fetch.assert_not_awaited()
+        pool.execute.assert_not_awaited()
+
     async def test_foreign_zabbix_archive_is_not_read(self):
         from unittest.mock import patch
         callback = AsyncMock()
@@ -191,7 +222,60 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_add_uses_parameters(self):
         pool = AsyncMock()
         await db.add_location(pool, 42, "Дім")
-        self.assertEqual(pool.execute.await_args.args[1:], (42, "Дім"))
+        self.assertEqual(pool.fetchval.await_args.args[1:], (42, "Дім"))
+
+    async def test_object_menu_and_recipient_access_check_ownership(self):
+        from unittest.mock import patch
+        callback = AsyncMock()
+        callback.from_user.id = 777
+        state = AsyncMock()
+        for action in ('object', 'objectsources', 'objectrec', 'selfadd', 'selfremove'):
+            callback.data = f'ui:{action}:42'
+            with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value=None)), \
+                 patch('svitlo_bot.__main__.db.add_self_recipient', AsyncMock()) as add_self, \
+                 patch('svitlo_bot.__main__.db.remove_recipient', AsyncMock()) as remove:
+                await user_buttons(callback, state, object(), object())
+            add_self.assert_not_awaited()
+            remove.assert_not_awaited()
+            self.assertIn('не знайдено', callback.message.answer.await_args.args[0])
+
+    async def test_object_menu_links_to_current_object(self):
+        from unittest.mock import patch
+        callback = AsyncMock()
+        callback.data = 'ui:object:42'
+        callback.from_user.id = 777
+        with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value={'name': 'Дім'})):
+            await user_buttons(callback, AsyncMock(), object(), object())
+        keyboard = callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard
+        actions = [row[0].callback_data for row in keyboard]
+        self.assertIn('ui:loc:42', actions)
+        self.assertIn('ui:objectsources:42', actions)
+        self.assertIn('ui:objectrec:42', actions)
+
+    async def test_owner_can_explicitly_add_self(self):
+        from unittest.mock import patch
+        callback = AsyncMock()
+        callback.data = 'ui:selfadd:42'
+        callback.from_user.id = 777
+        with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value={'name': 'Дім'})), \
+             patch('svitlo_bot.__main__.db.list_recipients', AsyncMock(return_value=[{'chat_id': 777}])), \
+             patch('svitlo_bot.__main__.db.add_self_recipient', AsyncMock()) as add_self:
+            await user_buttons(callback, AsyncMock(), object(), object())
+        self.assertEqual(add_self.await_args.args[1:], (777, 42))
+        self.assertIn('Ви отримуєте сповіщення', callback.message.answer.await_args.args[0])
+
+    async def test_admin_sees_recipients_directly_in_object(self):
+        from unittest.mock import patch
+        callback = AsyncMock()
+        callback.data = 'ui:objectrec:42'
+        callback.from_user.id = 174100936
+        with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value={'name': 'Дім'})), \
+             patch('svitlo_bot.__main__.db.list_recipients', AsyncMock(return_value=[{'chat_id': -100123}])):
+            await user_buttons(callback, AsyncMock(), object(), object())
+        keyboard = callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard
+        actions = [row[0].callback_data for row in keyboard]
+        self.assertIn('adm:add:42', actions)
+        self.assertIn('adm:target:42:-100123', actions)
 
     async def test_schedule_checks_owner(self):
         message = AsyncMock()
@@ -219,8 +303,38 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value=location)), patch('svitlo_bot.__main__.db.saved_schedule', AsyncMock(side_effect=[saved, None])) as stored:
             await show_schedule(message, object(), schedules)
         self.assertEqual(stored.await_count, 2)
-        self.assertIn('застарілими', message.answer.await_args_list[0].args[0])
-        self.assertIn('Графік не опубліковано', message.answer.await_args_list[1].args[0])
+        message.answer.assert_awaited_once()
+        text = message.answer.await_args.args[0]
+        self.assertIn('застарілими', text)
+        self.assertIn('Графік не опубліковано', text)
+        self.assertIn('СЬОГОДНІ', text)
+        self.assertNotIn('ЗАВТРА', text)
+
+    async def test_manual_schedule_uses_same_full_template_for_both_days(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        from zoneinfo import ZoneInfo
+        today = datetime.now(ZoneInfo('Europe/Kyiv')).date()
+        tomorrow = today + timedelta(days=1)
+        slots = {f'{h:02d}:{m:02d}': (1 if h < 2 else 2) for h in range(24) for m in (0, 30)}
+        data = {'date_today': today.isoformat(), 'regions': [{'cpu': 'x', 'schedule': {'1': {
+            today.isoformat(): slots, tomorrow.isoformat(): {key: 1 for key in slots}}}}]}
+        message = AsyncMock()
+        message.text, message.from_user.id = '/schedule 123', 42
+        location = {'name': 'Дім', 'schedule_source': 1, 'region': 'x', 'queue': '1'}
+        schedules = AsyncMock()
+        schedules.get.return_value = (data, datetime.now(timezone.utc), False)
+        with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value=location)):
+            await show_schedule(message, object(), schedules)
+        message.answer.assert_awaited_once()
+        text = message.answer.await_args.args[0]
+        self.assertIn('ГРАФІК ВІДКЛЮЧЕНЬ', text)
+        self.assertIn('СЬОГОДНІ', text)
+        self.assertIn('❌ Без світла 22 год\n💡 Зі світлом 2 год', text)
+        self.assertIn('🟢 00:00 ━ 02:00 (2 год)', text)
+        self.assertIn('🔴 02:00 ━ 00:00 (22 год)', text)
+        self.assertIn('ЗАВТРА', text)
+        self.assertIn('Зі світлом 24 год', text)
 
     async def test_setting_invalid_queue_does_not_update(self):
         message = AsyncMock()
@@ -240,13 +354,6 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         pool.fetchrow.side_effect = [{"name": "Дім"}, {"state": "ON", "valid_until": datetime.now(timezone.utc) - timedelta(seconds=1)}]
         await show_status(message, pool)
         self.assertIn("невідомий", message.answer.await_args.args[0])
-
-    def test_format_schedule_groups_slots_and_marks_missing(self):
-        source = {"regions": [{"cpu": "test", "schedule": {"1.1": {"2026-11-07": {"00:00": 1, "00:30": 1, "01:00": 2}}}}]}
-        rendered = format_day(schedule_for(source, "test", "1.1", date(2026, 11, 7)))
-        self.assertIn("00:00–01:00: 🟢", rendered)
-        self.assertIn("01:30–24:00: ⚪", rendered)
-
 
 if __name__ == "__main__":
     unittest.main()
