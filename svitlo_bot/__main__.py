@@ -123,7 +123,7 @@ async def object_menu(message, pool, owner_id, location_id):
     if not location:
         await message.answer('Об’єкт не знайдено.')
         return
-    await message.answer(f"📍 {location['name']}\n📡 Джерело графіка: {SOURCE_NAMES.get(location.get('schedule_source'), 'не налаштовано')}", reply_markup=buttons([
+    await message.answer(f"📍 {location['name']}", reply_markup=buttons([
         ('💡 Стан світла', f'ui:status:{location_id}'),
         ('📅 Переглянути графік', f'ui:schedule:{location_id}'),
         ('📤 Надіслати графік', f'ui:sendlist:{location_id}'),
@@ -970,11 +970,13 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
             reply_markup=buttons([(row['name'], f"ui:loc:{row['id']}") for row in rows]) if rows else None)
     elif action == 'loc' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
         location_id = int(parts[2])
-        if not await db.get_location(pool, callback.from_user.id, location_id):
+        location = await db.get_location(pool, callback.from_user.id, location_id)
+        if not location:
             await callback.message.answer("Об’єкт не знайдено.")
             return
         await state.update_data(location_id=location_id)
-        await callback.message.answer("Оберіть джерело графіка:", reply_markup=buttons([("Джерело 1", "ui:src:1"), ("Джерело 2", "ui:src:2"), ("Alerts Energy", "ui:src:3")]))
+        current = SOURCE_NAMES.get(location.get('schedule_source'), 'не налаштовано')
+        await callback.message.answer(f"Поточне джерело графіка: {current}\nОберіть джерело графіка:", reply_markup=buttons([(SOURCE_NAMES[i], f"ui:src:{i}") for i in (1, 2, 3)]))
     elif action == 'src' and len(parts) == 3 and parts[2] in ('1', '2', '3'):
         context = await state.get_data()
         if not context.get('location_id') or not await db.get_location(pool, callback.from_user.id, context['location_id']):
@@ -1362,7 +1364,7 @@ async def show_schedule(message: Message, pool, schedules, target_chat_id=None) 
         return
     today = datetime.now(ZoneInfo("Europe/Kyiv")).date()
     days = (today, today + timedelta(days=1))
-    results, details, notes = {}, [f"📡 Джерело графіка: {SOURCE_NAMES[location['schedule_source']]}"], {}
+    results, details, notes = {}, [], {}
     try:
         data, fetched, stale = await schedules.get(schedule_url(location['schedule_source'], location['region']))
     except (aiohttp.ClientError, TimeoutError, ValueError):

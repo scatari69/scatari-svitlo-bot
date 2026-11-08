@@ -8,7 +8,7 @@ from datetime import datetime, time, timedelta, timezone
 
 import aiohttp
 
-from .schedules import SOURCE_NAMES, schedule_for, schedule_url
+from .schedules import schedule_for, schedule_url
 from .statistics import KYIV, day_bounds
 
 
@@ -128,7 +128,7 @@ async def update_days(pool, location, days, fetched_at, now, checked_at=None):
                 results = {day: result for day, result, _ in days}
                 anchor = today if today in revisions else updates[0][0]
                 event_day, event_revision = updates[-1]
-                text = format_schedule_update(location['name'], today, results, details=[f"📡 Джерело графіка: {SOURCE_NAMES[location['schedule_source']]}"])
+                text = format_schedule_update(location['name'], today, results)
                 await queue_for_recipients(conn, location, anchor, revisions[anchor], f'change:{event_day}:{event_revision}', text, now, None)
 
 

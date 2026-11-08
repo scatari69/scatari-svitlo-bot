@@ -441,7 +441,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         message.answer.assert_awaited_once()
         text = message.answer.await_args.args[0]
         self.assertIn('ГРАФІК ВІДКЛЮЧЕНЬ', text)
-        self.assertIn('Джерело графіка: Джерело 1 (DTEK API)', text)
+        self.assertNotIn('Джерело графіка:', text)
         self.assertIn('СЬОГОДНІ', text)
         self.assertIn('❌ Без світла 22 год\n💡 Зі світлом 2 год', text)
         self.assertIn('🟢 00:00 ━ 02:00 (2 год)', text)
@@ -488,13 +488,15 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Немає даних: 0 год 10 хв', text)
         self.assertEqual(len(intervals_from_observations(observations)), 3)
 
-    async def test_object_displays_selected_schedule_source(self):
+    async def test_schedule_setup_displays_selected_source(self):
         from unittest.mock import patch
-        from svitlo_bot.__main__ import object_menu
-        message = AsyncMock()
-        with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value={'name': 'Дім', 'schedule_source': 3})):
-            await object_menu(message, object(), 42, 1)
-        self.assertIn('Джерело графіка: Alerts Energy', message.answer.await_args.args[0])
+        callback = AsyncMock()
+        callback.from_user.id = 42
+        callback.data = 'ui:loc:1'
+        for source, label in ((3, 'Alerts Energy'), (None, 'не налаштовано')):
+            with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value={'name': 'Дім', 'schedule_source': source})):
+                await user_buttons(callback, AsyncMock(), object(), AsyncMock())
+            self.assertIn(f'Поточне джерело графіка: {label}', callback.message.answer.await_args.args[0])
 
     async def test_status_hides_unknown_and_expired(self):
         from datetime import datetime, timedelta, timezone
