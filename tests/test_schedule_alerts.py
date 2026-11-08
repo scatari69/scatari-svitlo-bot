@@ -37,19 +37,25 @@ class ScheduleAlertTests(unittest.TestCase):
         self.assertIn('Перехід часу', text)
         text = format_schedule_update('Дім', day, {day: {'available': True, 'emergency': True, 'slots': slots}})
         self.assertIn('Аварійні відключення', text)
-        self.assertNotIn('Зі світлом', text)
-        self.assertEqual(text, '📍 Дім\n\n⚠️ Аварійні відключення, графік може не діяти.')
+        self.assertIn('Зі світлом 24 год', text)
+        self.assertIn('🟢 00:00 ━ 00:00 (24 год)', text)
+        self.assertIn('опублікований графік може не діяти', text)
         from datetime import timedelta
         both = {day: {'available': True, 'emergency': True, 'slots': slots},
                 day + timedelta(days=1): {'available': True, 'emergency': True, 'slots': slots}}
-        self.assertEqual(format_schedule_update('Дім', day, both), text)
+        self.assertIn('ЗАВТРА', format_schedule_update('Дім', day, both))
+        missing = format_schedule_update('Дім', day, {day: {'available': False, 'emergency': True}})
+        self.assertIn('Аварійні відключення', missing)
+        self.assertIn('Графік не опубліковано', missing)
 
     def test_longest_alternating_schedule_fits_one_telegram_message(self):
         from datetime import timedelta
         day = date(2026, 11, 7)
         slots = {f'{h:02d}:{m:02d}': ('UNKNOWN' if m == 0 else 'OFF') for h in range(24) for m in (0, 30)}
         result = {'available': True, 'emergency': False, 'slots': slots}
-        self.assertLessEqual(len(format_schedule_update('x' * 100, day, {day: result, day + timedelta(days=1): result})), 4096)
+        for emergency in (False, True):
+            result['emergency'] = emergency
+            self.assertLessEqual(len(format_schedule_update('x' * 100, day, {day: result, day + timedelta(days=1): result})), 4096)
     def test_transitions_require_known_previous_state(self):
         source = {'regions': [{'cpu': 'x', 'schedule': {'1': {'2026-11-07': {'00:00': 2, '00:30': 2, '01:00': 1, '01:30': 0, '02:00': 2}}}}]}
         day = date(2026, 11, 7)

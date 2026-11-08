@@ -58,7 +58,7 @@ def format_schedule_day(day, label, result):
     if not result:
         return header + '\n⚪ Дані графіка відсутні.'
     if result['emergency']:
-        return '⚠️ Аварійні відключення, графік може не діяти.'
+        header += '\n⚠️ Аварійні відключення, опублікований графік може не діяти.'
     if not result['available']:
         return header + '\n⚪ Графік не опубліковано.'
     slots = list(result['slots'].items())
@@ -83,8 +83,7 @@ def format_schedule_day(day, label, result):
 def format_schedule_update(name, today, results, heading='❗️ ОНОВЛЕННЯ ГРАФІКА', details=(), day_notes=None):
     day_notes = day_notes or {}
     current_result = results.get(today)
-    emergency = bool(current_result and current_result['emergency'])
-    parts = ([heading] if not emergency else []) + [f'📍 {name}']
+    parts = [heading, f'📍 {name}']
     parts.extend(details)
     current = format_schedule_day(today, 'СЬОГОДНІ', current_result)
     if today in day_notes:
@@ -92,7 +91,7 @@ def format_schedule_update(name, today, results, heading='❗️ ОНОВЛЕН�
     parts.append(current)
     tomorrow = today + timedelta(days=1)
     next_day = results.get(tomorrow)
-    if next_day and (next_day['available'] or next_day['emergency']) and not (emergency and next_day['emergency']):
+    if next_day and (next_day['available'] or next_day['emergency']):
         following = format_schedule_day(tomorrow, 'ЗАВТРА', next_day)
         if tomorrow in day_notes:
             following += '\n' + day_notes[tomorrow]
