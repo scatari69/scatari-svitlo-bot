@@ -33,10 +33,40 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         message.from_user.id = 777
         message.chat.type = 'private'
         handler = AsyncMock()
-        with patch('svitlo_bot.__main__.db.approved', AsyncMock(return_value=False)), patch('svitlo_bot.__main__.db.request_access', AsyncMock()) as request:
+        with patch('svitlo_bot.__main__.db.remember_user', AsyncMock(return_value=False)) as request:
             await AccessControl()(handler, message, {'pool': object()})
         handler.assert_not_awaited()
         request.assert_awaited_once()
+
+    async def test_admin_adds_by_id_and_verified_username(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from svitlo_bot.__main__ import receive_add_user
+        message, state = AsyncMock(), AsyncMock()
+        message.from_user.id = 174100936
+        with patch('svitlo_bot.__main__.db.add_user', AsyncMock()) as add_user, \
+             patch('svitlo_bot.__main__.db.users_by_username', AsyncMock(return_value=[{'id': 55}, {'id': 77}])):
+            message.text = '12345'
+            await receive_add_user(message, state, object())
+            self.assertEqual(add_user.await_args.args[1:], (12345, None))
+            message.bot.get_chat.side_effect = [SimpleNamespace(type='private', username='old_name'), SimpleNamespace(type='private', username='Example')]
+            message.text = '@example'
+            await receive_add_user(message, state, object())
+            self.assertEqual(add_user.await_args.args[1:], (77, 'example'))
+            self.assertEqual(add_user.await_count, 2)
+
+    async def test_unknown_username_and_non_admin_never_grant_access(self):
+        from unittest.mock import patch
+        from svitlo_bot.__main__ import receive_add_user
+        message, state = AsyncMock(), AsyncMock()
+        message.from_user.id, message.text = 174100936, '@unknown'
+        with patch('svitlo_bot.__main__.db.add_user', AsyncMock()) as add_user, \
+             patch('svitlo_bot.__main__.db.users_by_username', AsyncMock(return_value=[])):
+            await receive_add_user(message, state, object())
+            self.assertIn('не знайдено', message.answer.await_args.args[0])
+            message.from_user.id, message.text = 999, '12345'
+            await receive_add_user(message, state, object())
+            add_user.assert_not_awaited()
 
     async def test_channel_requires_bot_post_permission(self):
         from types import SimpleNamespace

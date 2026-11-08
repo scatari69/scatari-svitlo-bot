@@ -6,13 +6,32 @@ from svitlo_bot import db
 
 @unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "TEST_DATABASE_URL is not set")
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_admin_adds_unknown_user_and_preserves_existing_grants(self):
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner = 100022
+        try:
+            await db.add_user(pool, owner)
+            self.assertTrue(await db.approved(pool, owner))
+            await db.set_object_limit(pool, owner, 3)
+            before = await pool.fetchval('SELECT approved_at FROM users WHERE id=$1', owner)
+            await db.add_user(pool, owner, 'new_name')
+            row = await pool.fetchrow('SELECT username,object_limit,approved_at FROM users WHERE id=$1', owner)
+            self.assertEqual((row['username'], row['object_limit'], row['approved_at']), ('new_name', 3, before))
+            self.assertEqual([row['id'] for row in await db.users_by_username(pool, 'NEW_NAME')], [owner])
+            await db.set_approval(pool, owner, False)
+            await db.add_user(pool, owner)
+            self.assertTrue(await db.approved(pool, owner))
+        finally:
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
     async def test_subscription_limit_is_atomic_and_respects_refunds(self):
         import asyncio
         from datetime import datetime, timedelta, timezone
         pool = await db.connect(os.environ['TEST_DATABASE_URL'])
         owner, payload = 100021, 'test_subscription_100021'
         try:
-            await db.request_access(pool, owner, 'subscriber')
+            await db.remember_user(pool, owner, 'subscriber')
             await db.set_approval(pool, owner, True)
             self.assertIsNone(await db.add_location_with_limit(pool, owner, 'Дім'))
             await db.create_subscription_invoice(pool, payload, owner, 69)
@@ -65,6 +84,52 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
             await pool.close()
 
+    async def test_connection_timeout_and_recovery_notifications(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+        from svitlo_bot.monitoring import power_intervals
+        from svitlo_bot.notifications import deliver_one
+        from svitlo_bot.statistics import calculate
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id = 100023, None
+        try:
+            await db.remember_user(pool, owner, 'connection_owner')
+            await db.set_approval(pool, owner, True)
+            location_id = await db.add_location(pool, owner, 'Дім')
+            await db.add_self_recipient(pool, owner, location_id)
+            start = datetime.now(timezone.utc) - timedelta(minutes=4)
+            async def observe(key, state, seconds):
+                instant = start + timedelta(seconds=seconds)
+                await db.record_observation(pool, owner, location_id, key, 'zabbix', '', state, instant,
+                                            instant + timedelta(seconds=1 if state == 'UNKNOWN' else 120))
+            await observe('on', 'ON', 0)
+            await observe('restart', 'UNKNOWN', 60)
+            pending = await pool.fetchrow("SELECT * FROM notification_queue WHERE location_id=$1 AND event_key='connection:restart'", location_id)
+            self.assertGreater(pending['next_attempt'], datetime.now(timezone.utc) + timedelta(seconds=80))
+            await observe('same', 'ON', 90)
+            self.assertTrue(await pool.fetchval('SELECT abandoned FROM notification_queue WHERE id=$1', pending['id']))
+            self.assertEqual(await pool.fetchval("SELECT count(*) FROM notification_queue WHERE location_id=$1 AND event_key='same'", location_id), 0)
+            intervals = await power_intervals(pool, owner, location_id, start, start + timedelta(seconds=100))
+            self.assertEqual(calculate(intervals, start, start + timedelta(seconds=100)).unknown, timedelta(seconds=30))
+            await observe('lost_again', 'UNKNOWN', 100)
+            await observe('changed', 'OFF', 120)
+            self.assertTrue(await pool.fetchval("SELECT abandoned FROM notification_queue WHERE location_id=$1 AND event_key='connection:lost_again'", location_id))
+            self.assertIn('Світла немає', await pool.fetchval("SELECT text FROM notification_queue WHERE location_id=$1 AND event_key='changed'", location_id))
+            bot = AsyncMock()
+            self.assertTrue(await deliver_one(pool, bot))
+            await observe('long_loss', 'UNKNOWN', 130)
+            await pool.execute("UPDATE notification_queue SET next_attempt=now()-interval '1 second' WHERE location_id=$1 AND event_key='connection:long_loss'", location_id)
+            self.assertTrue(await deliver_one(pool, bot))
+            await observe('long_recovered', 'OFF', 230)
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertEqual(bot.send_message.await_count, 3)
+            self.assertIn('Зв’язок відновлено', bot.send_message.await_args.args[1])
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
     async def test_outage_message_uses_local_history_and_schedule(self):
         import json
         from datetime import datetime, time, timedelta, timezone
@@ -73,7 +138,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         pool = await db.connect(os.environ['TEST_DATABASE_URL'])
         owner, location_id = 100019, None
         try:
-            await db.request_access(pool, owner, 'outage_test')
+            await db.remember_user(pool, owner, 'outage_test')
             await db.set_approval(pool, owner, True)
             await db.add_location(pool, owner, 'Будинок')
             location_id = (await db.list_locations(pool, owner))[-1]['id']
@@ -179,7 +244,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         owner = 100003
         chat = -10012345
         try:
-            self.assertFalse(await db.request_access(pool, owner, "test"))
+            self.assertFalse(await db.remember_user(pool, owner, "test"))
             self.assertTrue(await db.set_approval(pool, owner, True))
             await db.add_location(pool, owner, "Тест сповіщень")
             location_id = (await db.list_locations(pool, owner))[-1]["id"]
@@ -218,7 +283,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         location_id = None
         owner = 100004
         try:
-            await db.request_access(pool, owner, 'owner')
+            await db.remember_user(pool, owner, 'owner')
             await db.set_approval(pool, owner, True)
             await db.add_location(pool, owner, 'Об’єкт')
             location_id = (await db.list_locations(pool, owner))[-1]['id']
@@ -258,7 +323,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         pool = await db.connect(os.environ['TEST_DATABASE_URL'])
         owner, chat, location_id = 100009, -10054321, None
         try:
-            await db.request_access(pool, owner, 'owner')
+            await db.remember_user(pool, owner, 'owner')
             await db.set_approval(pool, owner, True)
             await db.add_location(pool, owner, 'Тест')
             location_id = (await db.list_locations(pool, owner))[-1]['id']
@@ -317,7 +382,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(.01)
             self.fail('source manager did not update')
         try:
-            await db.request_access(pool, owner, 'owner')
+            await db.remember_user(pool, owner, 'owner')
             await db.set_approval(pool, owner, True)
             await db.add_location(pool, owner, 'Дім')
             location_id = (await db.list_locations(pool, owner))[-1]['id']
@@ -365,7 +430,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         start = datetime(2026, 1, 1, 7, 59, tzinfo=timezone.utc)
         end = datetime(2026, 1, 1, 10, 1, tzinfo=timezone.utc)
         try:
-            await db.request_access(pool, owner, 'owner')
+            await db.remember_user(pool, owner, 'owner')
             await db.set_approval(pool, owner, True)
             await db.add_location(pool, owner, 'Звіт')
             location_id = (await db.list_locations(pool, owner))[-1]['id']
@@ -549,7 +614,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         pool = await db.connect(os.environ['TEST_DATABASE_URL'])
         owner, location_id = 100010, None
         try:
-            await db.request_access(pool, owner, 'owner')
+            await db.remember_user(pool, owner, 'owner')
             await db.set_approval(pool, owner, True)
             await db.add_location(pool, owner, 'Дім')
             location_id = (await db.list_locations(pool, owner))[-1]['id']

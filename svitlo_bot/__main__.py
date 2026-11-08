@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import ipaddress
 import json
 from datetime import datetime, timedelta, timezone
@@ -53,9 +54,8 @@ class AccessControl(BaseMiddleware):
                 or isinstance(getattr(event, 'successful_payment', None), SuccessfulPayment)
                 or isinstance(getattr(event, 'refunded_payment', None), RefundedPayment)):
             return await handler(event, data)
-        if user.id != ADMIN_ID and not await db.approved(data['pool'], user.id):
-            await db.request_access(data['pool'], user.id, user.username)
-            await event.answer("Ваш запит на доступ надіслано адміністратору. Зачекайте на схвалення.")
+        if user.id != ADMIN_ID and not await db.remember_user(data['pool'], user.id, user.username):
+            await event.answer(f"Доступ не надано. Повідомте адміністратору свій Telegram ID: {user.id}.")
             return
         return await handler(event, data)
 
@@ -99,6 +99,7 @@ class Form(StatesGroup):
     snmp_privacy = State()
     statistics_date = State()
     object_limit = State()
+    add_user = State()
 
 
 def buttons(items):
@@ -1165,9 +1166,8 @@ async def send_test_notification(message, event):
 async def admin_menu(message: Message, pool) -> None:
     if message.from_user.id != ADMIN_ID:
         return
-    pending = await db.pending_users(pool)
-    await message.answer(f"🛠 Адмін-меню\nОчікують схвалення: {len(pending)}", reply_markup=buttons([
-        ("👤 Заявки", "adm:pending"), ("👥 Користувачі", "adm:users"),
+    await message.answer("🛠 Адмін-меню", reply_markup=buttons([
+        ("➕ Додати користувача", "adm:adduser"), ("👥 Користувачі", "adm:users"),
         ("🔔 Отримувачі", "adm:locations"), ("👤 Ліміти об’єктів", "adm:limits"), ("🧪 Тестові повідомлення", "adm:tests"),
         ("🩺 Діагностика", "adm:diagnostics"), ("ℹ️ ID чату", "adm:chatid")]))
 
@@ -1197,6 +1197,10 @@ async def admin_buttons(callback: CallbackQuery, state: FSMContext, pool):
         await send_test_notification(callback.message, parts[2])
     elif action == 'diagnostics':
         await callback.message.answer(diagnostics.text(await diagnostics.snapshot(pool)))
+    elif action == 'adduser' and len(parts) == 2:
+        await state.set_state(Form.add_user)
+        await callback.message.answer('Введіть Telegram ID або @username користувача. Для пошуку за @username користувач має спочатку написати боту.',
+            reply_markup=buttons([('⬅️ Адмін-меню', 'adm:menu')]))
     elif action == 'limits' and len(parts) == 2:
         rows = await db.approved_users(pool)
         items = [(f"@{r['username']} ({r['id']})" if r['username'] else str(r['id']), f"adm:limit:{r['id']}") for r in rows]
@@ -1206,14 +1210,13 @@ async def admin_buttons(callback: CallbackQuery, state: FSMContext, pool):
         await state.update_data(limit_user_id=int(parts[2]))
         await state.set_state(Form.object_limit)
         await callback.message.answer('Введіть дозволену кількість об’єктів від 0 до 1000. Існуючі об’єкти залишаться доступними.')
-    elif action in ('pending', 'users'):
-        rows = await (db.pending_users(pool) if action == 'pending' else db.approved_users(pool))
-        command = 'approve' if action == 'pending' else 'revoke'
-        await callback.message.answer("Оберіть користувача:" if rows else "Список порожній.",
-            reply_markup=buttons([(f"{'✅' if action == 'pending' else '🚫'} @{r['username']} ({r['id']})" if r['username'] else f"{r['id']}", f"adm:{command}:{r['id']}") for r in rows] + [("⬅️ Адмін-меню", "adm:menu")]))
-    elif action in ('approve', 'revoke') and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
-        updated = await db.set_approval(pool, int(parts[2]), action == 'approve')
-        await callback.message.answer(("Доступ схвалено." if action == 'approve' else "Доступ відкликано.") if updated else "Користувача не знайдено.")
+    elif action == 'users':
+        rows = await db.approved_users(pool)
+        await callback.message.answer("Оберіть користувача для відкликання доступу:" if rows else "Список порожній.",
+            reply_markup=buttons([(f"🚫 @{r['username']} ({r['id']})" if r['username'] else f"🚫 {r['id']}", f"adm:revoke:{r['id']}") for r in rows] + [("⬅️ Адмін-меню", "adm:menu")]))
+    elif action == 'revoke' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
+        updated = await db.set_approval(pool, int(parts[2]), False)
+        await callback.message.answer("Доступ відкликано." if updated else "Користувача не знайдено.")
     elif action == 'locations':
         rows = await db.all_locations(pool)
         await callback.message.answer("Оберіть об’єкт:" if rows else "Об’єктів немає.",
@@ -1277,6 +1280,43 @@ async def admin_buttons(callback: CallbackQuery, state: FSMContext, pool):
         await callback.message.answer("Ваш ID: 174100936. Щоб дізнатися ID групи, надішліть у ній /chatid. ID каналу можна отримати в його налаштуваннях або через Telegram-клієнт.")
 
 
+@router.message(Form.add_user, F.chat.type == ChatType.PRIVATE, F.text)
+async def receive_add_user(message: Message, state: FSMContext, pool):
+    if message.from_user.id != ADMIN_ID:
+        return
+    value = (message.text or '').strip()
+    if value.isascii() and value.isdigit() and len(value) <= 16 and 0 < int(value) < 2**52:
+        user_id, username = int(value), None
+    elif value.startswith('@') and re.fullmatch(r'[A-Za-z0-9_]{1,32}', value[1:]):
+        username = value[1:]
+        candidates = await db.users_by_username(pool, username)
+        if len(candidates) > 20:
+            await message.answer('Не вдалося однозначно визначити користувача. Введіть його Telegram ID.')
+            return
+        matches = []
+        for row in candidates:
+            try:
+                chat = await message.bot.get_chat(row['id'])
+            except TelegramAPIError:
+                await message.answer('Не вдалося перевірити @username. Введіть Telegram ID користувача.')
+                return
+            if chat.type == ChatType.PRIVATE and isinstance(chat.username, str) and chat.username.casefold() == username.casefold():
+                matches.append(row['id'])
+        if len(matches) != 1:
+            await message.answer('Користувача не знайдено. Він має написати боту зі своїм поточним @username, або введіть його Telegram ID.')
+            return
+        user_id = matches[0]
+    else:
+        await message.answer('Введіть коректний Telegram ID або @username.')
+        return
+    if user_id == ADMIN_ID:
+        await message.answer('Це адміністратор бота; додавати його не потрібно.')
+        return
+    await db.add_user(pool, user_id, username)
+    await state.clear()
+    await message.answer(f'Доступ користувачу {user_id} надано. Ліміт об’єктів можна налаштувати в адмін-меню.')
+
+
 @router.message(Form.object_limit, F.chat.type == ChatType.PRIVATE, F.text)
 async def receive_object_limit(message: Message, state: FSMContext, pool):
     if message.from_user.id != ADMIN_ID:
@@ -1295,17 +1335,16 @@ async def receive_object_limit(message: Message, state: FSMContext, pool):
     await message.answer('Ліміт збережено.' if saved else 'Користувача не знайдено.')
 
 
-@router.message(Command("approve", "revoke"), F.chat.type == ChatType.PRIVATE)
-async def approve_user(message: Message, pool) -> None:
+@router.message(Command("revoke"), F.chat.type == ChatType.PRIVATE)
+async def revoke_user(message: Message, pool) -> None:
     if message.from_user.id != ADMIN_ID:
         return
-    parts = (message.text or "").split()
+    parts = (message.text or '').split()
     if len(parts) != 2 or not parts[1].isascii() or not parts[1].isdigit() or len(parts[1]) > 18:
-        await message.answer("Формат: /approve ID або /revoke ID")
+        await message.answer('Формат: /revoke ID')
         return
-    allowed = parts[0].split('@')[0] == '/approve'
-    updated = await db.set_approval(pool, int(parts[1]), allowed)
-    await message.answer(("Доступ схвалено." if allowed else "Доступ відкликано.") if updated else "Користувача не знайдено: він має спочатку написати боту.")
+    updated = await db.set_approval(pool, int(parts[1]), False)
+    await message.answer('Доступ відкликано.' if updated else 'Користувача не знайдено.')
 
 
 @router.message(Command("chatid"))

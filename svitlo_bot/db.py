@@ -304,7 +304,7 @@ async def record_observation(pool, owner_id, location_id, event_key, source, raw
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", location_id)
-            previous = await conn.fetchrow("SELECT state, observed_at, valid_until FROM observations WHERE location_id=$1 ORDER BY observed_at DESC LIMIT 1", location_id)
+            previous = await conn.fetchrow("SELECT state, source, observed_at, valid_until FROM observations WHERE location_id=$1 ORDER BY observed_at DESC LIMIT 1", location_id)
             result = await conn.execute("""
                 INSERT INTO observations(location_id, event_key, source, raw_value, state, observed_at, valid_until)
                 SELECT id, $3, $4, $5, $6, $7, $8 FROM locations WHERE id=$1 AND owner_id=$2
@@ -314,6 +314,28 @@ async def record_observation(pool, owner_id, location_id, event_key, source, raw
                 return False
             if previous and observed_at > previous['observed_at']:
                 old = previous['state'] if previous['valid_until'] >= observed_at else 'UNKNOWN'
+                connection_loss = (state == 'UNKNOWN' and previous['state'] in ('ON', 'OFF')
+                                   and previous['source'] == source)
+                if connection_loss:
+                    old = previous['state']
+                episode = None
+                if old == 'UNKNOWN' and state in ('ON', 'OFF'):
+                    episode = await conn.fetchrow("""
+                        SELECT o.event_key,p.state FROM observations o
+                        JOIN LATERAL (SELECT state,source FROM observations WHERE location_id=o.location_id
+                            AND observed_at<o.observed_at ORDER BY observed_at DESC LIMIT 1) p ON true
+                        WHERE o.location_id=$1 AND o.state='UNKNOWN' AND o.source=$3 AND o.observed_at<$2
+                          AND p.state IN ('ON','OFF') AND p.source=o.source
+                          AND EXISTS (SELECT 1 FROM notification_queue q WHERE q.location_id=o.location_id
+                                      AND q.event_key='connection:' || o.event_key)
+                          AND NOT EXISTS (SELECT 1 FROM observations n WHERE n.location_id=o.location_id
+                              AND n.observed_at>o.observed_at AND n.observed_at<$2 AND n.state IN ('ON','OFF'))
+                        ORDER BY o.observed_at DESC LIMIT 1
+                    """, location_id, observed_at, source)
+                    if episode:
+                        await conn.execute("""UPDATE notification_queue SET abandoned=true
+                            WHERE location_id=$1 AND event_key=$2 AND NOT delivered AND NOT abandoned""",
+                            location_id, 'connection:' + episode['event_key'])
                 text = POWER_MESSAGES.get((old, state))
                 if text:
                     is_power_change = (old, state) in (('ON', 'OFF'), ('OFF', 'ON'))
@@ -321,17 +343,22 @@ async def record_observation(pool, owner_id, location_id, event_key, source, raw
                         text = await power_alerts.outage_context(conn, location_id, observed_at, state)
                     logging.warning('Стан моніторингу об’єкта %s: %s → %s', location_id, old, state)
                     await conn.execute("""
-                        INSERT INTO notification_queue(location_id,event_key,chat_id,text,actual_generation)
+                        INSERT INTO notification_queue(location_id,event_key,chat_id,text,actual_generation,next_attempt)
                         SELECT l.id, $2, r.chat_id,
                             CASE WHEN $4 THEN $5 || E'\\n📍 ' || l.name || E'\\n\\n' || $3
-                                 ELSE $3 || E'\\n📍 ' || l.name END, r.actual_generation
+                                 ELSE $3 || E'\\n📍 ' || l.name END, r.actual_generation,
+                            now() + CASE WHEN $6 THEN interval '90 seconds' ELSE interval '0 seconds' END
                         FROM locations l JOIN recipients r ON r.location_id=l.id
                         LEFT JOIN users u ON u.id=r.chat_id
                         LEFT JOIN users owner ON owner.id=l.owner_id
                         WHERE l.id=$1 AND r.actual_enabled AND (l.owner_id=174100936 OR owner.approved=true)
                           AND (r.chat_id < 0 OR r.chat_id=174100936 OR u.approved=true)
+                          AND ($7::text IS NULL OR EXISTS (SELECT 1 FROM notification_queue q
+                              WHERE q.location_id=l.id AND q.chat_id=r.chat_id AND q.event_key=$7 AND q.delivered))
                         ON CONFLICT DO NOTHING
-                    """, location_id, event_key, text, is_power_change, POWER_MESSAGES[(old, state)])
+                    """, location_id, 'connection:' + event_key if connection_loss else event_key,
+                        text, is_power_change, POWER_MESSAGES[(old, state)], connection_loss,
+                        'connection:' + episode['event_key'] if episode and episode['state'] == state else None)
             return True
 
 
@@ -356,7 +383,7 @@ async def latest_observation(pool, owner_id, location_id):
     """, location_id, owner_id)
 
 
-async def request_access(pool, user_id, username):
+async def remember_user(pool, user_id, username):
     return await pool.fetchval("""INSERT INTO users(id, username) VALUES($1, $2)
         ON CONFLICT(id) DO UPDATE SET username=EXCLUDED.username RETURNING approved""", user_id, username)
 
@@ -372,8 +399,14 @@ async def set_approval(pool, user_id, allowed):
             return result == "UPDATE 1"
 
 
-async def pending_users(pool):
-    return await pool.fetch("SELECT id, username FROM users WHERE approved=false ORDER BY id LIMIT 50")
+async def add_user(pool, user_id, username=None):
+    await pool.execute("""INSERT INTO users(id,username,approved,approved_at) VALUES($1,$2,true,now())
+        ON CONFLICT(id) DO UPDATE SET username=COALESCE(EXCLUDED.username,users.username),
+        approved_at=CASE WHEN users.approved THEN users.approved_at ELSE now() END, approved=true""", user_id, username)
+
+
+async def users_by_username(pool, username):
+    return await pool.fetch('SELECT id FROM users WHERE lower(username)=lower($1) ORDER BY id LIMIT 21', username)
 
 
 async def approved_users(pool):
