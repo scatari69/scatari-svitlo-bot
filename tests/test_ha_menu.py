@@ -33,7 +33,7 @@ class HomeAssistantMenuTests(unittest.IsolatedAsyncioTestCase):
     async def test_large_entity_list_is_bounded_and_search_covers_all_entities(self):
         message = AsyncMock()
         cipher = Fernet(Fernet.generate_key())
-        state = State({'ha_url': 'https://example.test', 'ha_secret': cipher.encrypt(b'token').decode()})
+        state = State({'location_id': 5, 'ha_url': 'https://example.test', 'ha_secret': cipher.encrypt(b'token').decode()})
         rows = [{'entity_id': f'sensor.entity_{i:03}', 'state': 'on',
                  'attributes': {'friendly_name': 'Дуже довга назва ' * 20}} for i in range(200)]
         response = Response()
@@ -42,7 +42,7 @@ class HomeAssistantMenuTests(unittest.IsolatedAsyncioTestCase):
         session.get = lambda *args, **kwargs: response
         await list_ha_entities(message, state, await state.get_data(), cipher, session, [])
         keyboard = message.answer.await_args.kwargs['reply_markup'].inline_keyboard
-        self.assertEqual(len(keyboard), 11)
+        self.assertEqual(len(keyboard), 12)
         self.assertTrue(all(len(row[0].text) <= 50 for row in keyboard))
         self.assertEqual(len(state.data['ha_entities']), 10)
         await list_ha_entities(message, state, await state.get_data(), cipher, session, [], 'entity_199')
@@ -51,7 +51,7 @@ class HomeAssistantMenuTests(unittest.IsolatedAsyncioTestCase):
     async def test_token_deleted_and_entities_discovered(self):
         message = AsyncMock()
         message.text = 'secret-token'
-        state = State({'ha_url': 'https://example.test'})
+        state = State({'location_id': 5, 'ha_url': 'https://example.test'})
         cipher = Fernet(Fernet.generate_key())
         session = AsyncMock()
         session.get = lambda *args, **kwargs: Response()

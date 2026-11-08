@@ -172,6 +172,23 @@ async def connect(dsn: str) -> asyncpg.Pool:
                 if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 13)"):
                     await conn.execute("ALTER TABLE monitoring_sources ADD COLUMN paused boolean NOT NULL DEFAULT false")
                     await conn.execute("INSERT INTO schema_migrations(version) VALUES (13)")
+                if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 14)"):
+                    await conn.execute("""
+                        ALTER TABLE users ADD COLUMN object_limit integer NOT NULL DEFAULT 0 CHECK (object_limit >= 0);
+                        CREATE TABLE subscription_invoices (
+                            payload text PRIMARY KEY, user_id bigint NOT NULL, amount integer NOT NULL CHECK (amount > 0),
+                            created_at timestamptz NOT NULL DEFAULT now(), reserved_at timestamptz
+                        );
+                        CREATE TABLE subscription_payments (
+                            charge_id text PRIMARY KEY, payload text NOT NULL REFERENCES subscription_invoices(payload),
+                            user_id bigint NOT NULL, amount integer NOT NULL, expires_at timestamptz NOT NULL,
+                            first_payment boolean NOT NULL DEFAULT false, refunded boolean NOT NULL DEFAULT false
+                        );
+                        CREATE TABLE subscription_refunds (
+                            charge_id text PRIMARY KEY, user_id bigint NOT NULL
+                        );
+                    """)
+                    await conn.execute("INSERT INTO schema_migrations(version) VALUES (14)")
     except BaseException:
         await pool.close()
         raise
@@ -182,8 +199,84 @@ async def add_location(pool: asyncpg.Pool, owner_id: int, name: str) -> int:
     return await pool.fetchval('INSERT INTO locations(owner_id, name) VALUES($1, $2) RETURNING id', owner_id, name)
 
 
+async def add_location_with_limit(pool, owner_id, name):
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute('SELECT pg_advisory_xact_lock($1)', -owner_id)
+            allowed = await conn.fetchval("""SELECT $1=174100936 OR (
+                EXISTS(SELECT 1 FROM users WHERE id=$1 AND approved) AND
+                (SELECT count(*) FROM locations WHERE owner_id=$1) < GREATEST(
+                    COALESCE((SELECT object_limit FROM users WHERE id=$1 AND approved),0),
+                    CASE WHEN EXISTS(SELECT 1 FROM subscription_payments WHERE user_id=$1 AND NOT refunded AND expires_at>now()) THEN 1 ELSE 0 END))""", owner_id)
+            if not allowed:
+                return None
+            return await conn.fetchval('INSERT INTO locations(owner_id,name) VALUES($1,$2) RETURNING id', owner_id, name)
+
+
+async def set_object_limit(pool, user_id, limit):
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute('SELECT pg_advisory_xact_lock($1)', -user_id)
+            return await conn.execute('UPDATE users SET object_limit=$2 WHERE id=$1', user_id, limit) == 'UPDATE 1'
+
+
+async def subscription_status(pool, user_id):
+    return await pool.fetchrow("""SELECT u.object_limit,
+        (SELECT max(expires_at) FROM subscription_payments WHERE user_id=$1 AND NOT refunded) AS expires_at,
+        (SELECT p.charge_id FROM subscription_payments p WHERE p.user_id=$1 AND p.first_payment
+           AND p.payload=(SELECT q.payload FROM subscription_payments q WHERE q.user_id=$1 AND NOT q.refunded ORDER BY q.expires_at DESC LIMIT 1)
+           LIMIT 1) AS charge_id
+        FROM users u WHERE u.id=$1""", user_id)
+
+
+async def create_subscription_invoice(pool, payload, user_id, amount):
+    await pool.execute('INSERT INTO subscription_invoices(payload,user_id,amount) VALUES($1,$2,$3)', payload, user_id, amount)
+
+
+async def valid_subscription_invoice(pool, payload, user_id, amount):
+    return await pool.fetchval('SELECT EXISTS(SELECT 1 FROM subscription_invoices WHERE payload=$1 AND user_id=$2 AND amount=$3)', payload, user_id, amount)
+
+
+async def reserve_subscription_checkout(pool, payload, user_id, amount):
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute('SELECT pg_advisory_xact_lock($1)', -user_id)
+            eligible = await conn.fetchval("""SELECT
+                EXISTS(SELECT 1 FROM users WHERE id=$1 AND approved)
+                AND NOT EXISTS(SELECT 1 FROM subscription_payments WHERE user_id=$1 AND NOT refunded AND expires_at>now())
+                AND NOT EXISTS(SELECT 1 FROM subscription_invoices WHERE user_id=$1 AND reserved_at>now()-interval '10 minutes')""", user_id)
+            if not eligible:
+                return False
+            return await conn.execute('UPDATE subscription_invoices SET reserved_at=now() WHERE payload=$1 AND user_id=$2 AND amount=$3', payload, user_id, amount) == 'UPDATE 1'
+
+
+async def record_subscription_payment(pool, payload, user_id, amount, charge_id, expires_at, first):
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute('SELECT pg_advisory_xact_lock($1)', -user_id)
+            return await conn.execute("""INSERT INTO subscription_payments(charge_id,payload,user_id,amount,expires_at,first_payment,refunded)
+                SELECT $1,payload,user_id,amount,$5,$6,EXISTS(SELECT 1 FROM subscription_refunds WHERE charge_id=$1 AND user_id=$3)
+                FROM subscription_invoices WHERE payload=$2 AND user_id=$3 AND amount=$4
+                ON CONFLICT(charge_id) DO NOTHING""", charge_id, payload, user_id, amount, expires_at, first) == 'INSERT 0 1'
+
+
+async def refund_subscription_payment(pool, user_id, charge_id):
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute('SELECT pg_advisory_xact_lock($1)', -user_id)
+            await conn.execute('INSERT INTO subscription_refunds(charge_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING', charge_id, user_id)
+            return await conn.execute('UPDATE subscription_payments SET refunded=true WHERE user_id=$1 AND charge_id=$2', user_id, charge_id) == 'UPDATE 1'
+
+
 async def list_locations(pool: asyncpg.Pool, owner_id: int) -> list[str]:
     return await pool.fetch("SELECT id, name FROM locations WHERE owner_id = $1 ORDER BY id", owner_id)
+
+
+async def delete_location(pool, owner_id, location_id):
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute('SELECT pg_advisory_xact_lock($1)', location_id)
+            return await conn.execute('DELETE FROM locations WHERE id=$1 AND owner_id=$2', location_id, owner_id) == 'DELETE 1'
 
 
 async def rename_location(pool, owner_id, location_id, name):

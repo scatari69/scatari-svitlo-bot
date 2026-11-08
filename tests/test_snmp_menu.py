@@ -23,7 +23,7 @@ class SnmpMenuTests(unittest.IsolatedAsyncioTestCase):
     async def test_community_deleted_and_encrypted(self):
         message = AsyncMock()
         message.text = 'private-community'
-        state = State({'snmp_host': 'router.example'})
+        state = State({'location_id': 5, 'snmp_host': 'router.example'})
         cipher = Fernet(Fernet.generate_key())
         with patch('svitlo_bot.__main__.snmp.interfaces', AsyncMock(return_value=[{'index': 2, 'description': 'WAN'}])):
             await receive_snmp_community(message, state, cipher, [])

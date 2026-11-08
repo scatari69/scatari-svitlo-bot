@@ -162,7 +162,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         pool = AsyncMock()
         await admin_buttons(callback, AsyncMock(), pool)
         keyboard = callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard
-        actions = [row[0].callback_data for row in keyboard]
+        actions = [row[0].callback_data for row in keyboard if row[0].callback_data.startswith('adm:test:')]
         self.assertEqual(len(actions), 13)
         for action in actions:
             callback.data = action
@@ -240,6 +240,22 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 await user_buttons(callback, state, object(), schedules)
         self.assertEqual(save.await_args.args[1:], (777, 42, 3, 'lviv:operator', '1.1'))
         self.assertTrue(schedules.get.await_args_list[1].args[0].endswith('/lviv/shutdowns'))
+
+    async def test_delete_object_requires_confirmation_and_owner(self):
+        from unittest.mock import patch
+        callback = AsyncMock()
+        callback.from_user.id = 777
+        state = AsyncMock()
+        with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value={'name': 'Дім'})), \
+             patch('svitlo_bot.__main__.db.delete_location', AsyncMock(return_value=True)) as delete, \
+             patch('svitlo_bot.__main__.db.list_locations', AsyncMock(return_value=[])):
+            callback.data = 'ui:delete:42'
+            await user_buttons(callback, state, object(), AsyncMock())
+            delete.assert_not_awaited()
+            self.assertIn('вся історія', callback.message.answer.await_args.args[0])
+            callback.data = 'ui:confirmdelete:42'
+            await user_buttons(callback, state, object(), AsyncMock())
+            self.assertEqual(delete.await_args.args[1:], (777, 42))
 
     async def test_locations_use_sender_id(self):
         message = AsyncMock()

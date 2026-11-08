@@ -46,7 +46,7 @@ class ZabbixMenuTests(unittest.IsolatedAsyncioTestCase):
     async def test_token_is_deleted_and_encrypted_before_state_storage(self):
         message = AsyncMock()
         message.text = 'private-token'
-        state = State({'zabbix_url': 'https://example.test'})
+        state = State({'location_id': 5, 'zabbix_url': 'https://example.test'})
         cipher = Fernet(Fernet.generate_key())
         client = SimpleNamespace(request=AsyncMock(return_value=[{'hostid': '1', 'name': 'Host', 'interfaces': []}]))
         with patch('svitlo_bot.__main__.ZabbixClient', return_value=client):
