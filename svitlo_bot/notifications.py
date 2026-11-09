@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -60,7 +60,15 @@ async def deliver_one(pool, bot):
                 location_id = await conn.fetchval('SELECT location_id FROM notification_queue WHERE id=$1', row['id'])
                 owner_id = await conn.fetchval('SELECT owner_id FROM locations WHERE id=$1', location_id)
                 intervals = await power_intervals(conn, owner_id, location_id, start, end)
-                result, image = await asyncio.to_thread(lambda: (calculate(intervals, start, end), reports.chart(intervals, boundaries, labels)))
+                first_day = start.astimezone(reports.KYIV).date()
+                if row['report_kind'] == 'day':
+                    plan = await reports.saved_plan(conn, owner_id, location_id, first_day)
+                elif row['report_kind'] == 'month':
+                    last_day = (end - timedelta(microseconds=1)).astimezone(reports.KYIV).date()
+                    plan = await reports.saved_plans(conn, owner_id, location_id, first_day, last_day)
+                else:
+                    plan = None
+                result, image = await asyncio.to_thread(lambda: (calculate(intervals, start, end), reports.chart(intervals, boundaries, labels, row['report_kind'], plan)))
                 text = reports.summary(row['name'], row['report_kind'], start, end, result, intervals, datetime.now(timezone.utc))
                 await conn.execute('UPDATE notification_queue SET text=$2, image=$3 WHERE id=$1', row['id'], text, image)
             try:

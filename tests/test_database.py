@@ -189,6 +189,60 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await pool.execute('DELETE FROM users WHERE id=$1', owner)
             await pool.close()
 
+    async def test_saved_plan_is_scoped_to_owner_and_current_source(self):
+        import json
+        from datetime import datetime, timezone
+        from svitlo_bot import reports
+        from svitlo_bot.statistics import KYIV
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id = 100026, None
+        try:
+            location_id = await db.add_location(pool, owner, 'Дім')
+            await db.set_schedule(pool, owner, location_id, 3, 'kyiv:operator', '1.1')
+            now = datetime.now(timezone.utc)
+            day = now.astimezone(KYIV).date()
+            result = {'date': day.isoformat(), 'available': True, 'emergency': False, 'slots': {'00:00': 'OFF'}}
+            await pool.execute("""INSERT INTO daily_plans(location_id,day,source,region,queue,content,checked_at,fetched_at)
+                VALUES($1,$2,3,'kyiv:operator','1.1',$3::jsonb,$4,$4)""", location_id, day, json.dumps({'schedule': result}), now)
+            plan = await reports.saved_plan(pool, owner, location_id, day)
+            self.assertEqual(plan['schedule']['slots']['00:00'], 'OFF')
+            self.assertIsNone(await reports.saved_plan(pool, owner + 1, location_id, day))
+            await db.set_schedule(pool, owner, location_id, 1, 'other', '1.1')
+            self.assertIsNone(await reports.saved_plan(pool, owner, location_id, day))
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.close()
+
+    async def test_last_valid_daily_plan_survives_unavailable_response(self):
+        from datetime import datetime, timedelta, timezone
+        from svitlo_bot import reports
+        from svitlo_bot.schedule_alerts import _update_day
+        from svitlo_bot.statistics import KYIV
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id = 100027, None
+        try:
+            location_id = await db.add_location(pool, owner, 'Дім')
+            await db.set_schedule(pool, owner, location_id, 3, 'kyiv:operator', '1.1')
+            location = await pool.fetchrow('SELECT * FROM locations WHERE id=$1', location_id)
+            now = datetime.now(timezone.utc)
+            day = now.astimezone(KYIV).date()
+            valid = {'date': day.isoformat(), 'available': True, 'emergency': False, 'slots': {'00:00': 'OFF'}}
+            unavailable = {'date': day.isoformat(), 'available': False, 'emergency': True, 'slots': {}}
+            async with pool.acquire() as conn:
+                await _update_day(conn, location, day, valid, None, now, now, now)
+                later = now + timedelta(minutes=1)
+                await _update_day(conn, location, day, unavailable, None, later, later, later)
+            plan = await reports.saved_plan(pool, owner, location_id, day)
+            self.assertEqual(plan['schedule']['slots'], {'00:00': 'OFF'})
+            self.assertTrue(plan['latest_emergency'])
+            self.assertTrue(plan['latest_unavailable'])
+            self.assertEqual(plan['checked_at'], now)
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.close()
+
     async def test_outage_message_uses_local_history_and_schedule(self):
         import json
         from datetime import datetime, time, timedelta, timezone
@@ -257,7 +311,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             row = await db.get_location(pool, 100001, location_id)
             self.assertEqual((row["name"], row["schedule_source"], row["region"], row["queue"]),
                              ("Нова назва", 1, "kyiv", "1.1"))
-            self.assertEqual(await pool.fetchval("SELECT count(*) FROM schema_migrations"), 15)
+            self.assertEqual(await pool.fetchval("SELECT count(*) FROM schema_migrations"), 16)
         finally:
             await pool.execute("DELETE FROM locations WHERE id=$1 AND owner_id=$2", location_id, 100001)
             await pool.close()

@@ -187,7 +187,15 @@ async def send_statistics(message, pool, owner_id, location_id, kind, bounds):
         return
     start, end, boundaries, labels = bounds
     intervals = await power_intervals(pool, owner_id, location_id, start, end)
-    result, picture = await asyncio.to_thread(lambda: (calculate(intervals, start, end), reports.chart(intervals, boundaries, labels)))
+    first_day = start.astimezone(ZoneInfo('Europe/Kyiv')).date()
+    last_day = max(start, end - timedelta(microseconds=1)).astimezone(ZoneInfo('Europe/Kyiv')).date()
+    if kind == 'day':
+        plan = await reports.saved_plan(pool, owner_id, location_id, first_day)
+    elif kind in ('week', 'month'):
+        plan = await reports.saved_plans(pool, owner_id, location_id, first_day, last_day)
+    else:
+        plan = None
+    result, picture = await asyncio.to_thread(lambda: (calculate(intervals, start, end), reports.chart(intervals, boundaries, labels, kind, plan)))
     await message.answer_photo(BufferedInputFile(picture, filename='statistics.png'),
                                caption=reports.summary(location['name'], kind, start, end, result, intervals, datetime.now(timezone.utc)))
 
@@ -1050,6 +1058,7 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
             return
         await callback.message.answer("Оберіть період:", reply_markup=buttons([
             ("Сьогодні", f"ui:stats:{location_id}:day:0"), ("Учора", f"ui:stats:{location_id}:day:1"),
+            ("Останні 7 днів", f"ui:stats:{location_id}:week:0"),
             ("Цей місяць", f"ui:stats:{location_id}:month:0"), ("Минулий місяць", f"ui:stats:{location_id}:month:1"),
             ("Цей рік", f"ui:stats:{location_id}:year:0"), ("Минулий рік", f"ui:stats:{location_id}:year:1"),
             ("📆 Обрати дату", f"ui:statdate:{location_id}"), ("⬅️ До об’єкта", f"ui:object:{location_id}")]))
@@ -1069,7 +1078,7 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
         await state.set_state(Form.statistics_date)
         example = {'day': 'ДД.ММ.РРРР', 'month': 'ММ.РРРР', 'year': 'РРРР'}[kind]
         await callback.message.answer(f'Введіть період у форматі {example} або «Скасувати».')
-    elif action == 'stats' and len(parts) == 5 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18 and parts[3] in ('day', 'month', 'year') and parts[4] in ('0', '1'):
+    elif action == 'stats' and len(parts) == 5 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18 and parts[3] in ('day', 'week', 'month', 'year') and parts[4] in ('0', '1'):
         location_id, kind, previous = int(parts[2]), parts[3], parts[4] == '1'
         await send_statistics(callback.message, pool, callback.from_user.id, location_id, kind,
                               reports.period(kind, datetime.now(timezone.utc), previous))
@@ -1182,7 +1191,11 @@ async def send_test_notification(message, event):
         start, end, boundaries, labels = reports.period(kind, now, previous=True)
         span = end - start
         intervals = [Interval(start, start + span / 2, 'ON'), Interval(start + span / 2, start + span * 3 / 4, 'OFF')]
-        result, picture = await asyncio.to_thread(lambda: (calculate(intervals, start, end), reports.chart(intervals, boundaries, labels)))
+        slots = {f'{hour:02d}:{minute:02d}': ('OFF' if 6 <= hour < 12 or 18 <= hour < 22 else 'ON')
+                 for hour in range(24) for minute in (0, 30)}
+        plan = {'schedule': {'date': start.astimezone(ZoneInfo('Europe/Kyiv')).date().isoformat(), 'available': True, 'emergency': False, 'slots': slots},
+                'fetched_at': now, 'checked_at': now} if kind == 'day' else None
+        result, picture = await asyncio.to_thread(lambda: (calculate(intervals, start, end), reports.chart(intervals, boundaries, labels, kind, plan)))
         caption = prefix + reports.summary(name, kind, start, end, result, intervals, now)
         await message.answer_photo(BufferedInputFile(picture, filename='test-report.png'), caption=caption)
         return

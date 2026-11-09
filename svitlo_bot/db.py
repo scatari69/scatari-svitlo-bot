@@ -196,6 +196,19 @@ async def connect(dsn: str) -> asyncpg.Pool:
                         ADD COLUMN admin_notice_attempts integer NOT NULL DEFAULT 0,
                         ADD COLUMN admin_notice_next timestamptz NOT NULL DEFAULT now()""")
                     await conn.execute("INSERT INTO schema_migrations(version) VALUES (15)")
+                if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 16)"):
+                    await conn.execute("""
+                        CREATE TABLE daily_plans (
+                            location_id bigint NOT NULL REFERENCES locations(id) ON DELETE CASCADE,
+                            day date NOT NULL, source smallint NOT NULL, region text NOT NULL, queue text NOT NULL,
+                            content jsonb NOT NULL, checked_at timestamptz NOT NULL, fetched_at timestamptz NOT NULL,
+                            PRIMARY KEY(location_id,day)
+                        );
+                        INSERT INTO daily_plans(location_id,day,source,region,queue,content,checked_at,fetched_at)
+                        SELECT location_id,day,source,region,queue,content,checked_at,fetched_at FROM schedule_versions
+                        WHERE content->'schedule'->'available'='true'::jsonb AND content->'schedule'->>'date'=day::text;
+                    """)
+                    await conn.execute("INSERT INTO schema_migrations(version) VALUES (16)")
     except BaseException:
         await pool.close()
         raise
@@ -304,10 +317,23 @@ async def get_location(pool, owner_id: int, location_id: int):
 
 async def saved_schedule(pool, owner_id, location_id, day):
     return await pool.fetchrow("""
-        SELECT s.content, s.fetched_at FROM schedule_versions s JOIN locations l ON l.id=s.location_id
+        SELECT s.content, s.fetched_at, s.checked_at FROM schedule_versions s JOIN locations l ON l.id=s.location_id
         WHERE s.location_id=$1 AND l.owner_id=$2 AND s.day=$3
           AND s.source=l.schedule_source AND s.region=l.region AND s.queue=l.queue
     """, location_id, owner_id, day)
+
+
+async def saved_plans(pool, owner_id, location_id, first_day, last_day):
+    return await pool.fetch("""SELECT p.day,p.content,p.fetched_at,p.checked_at,p.source,p.region,p.queue,
+            COALESCE(s.content->'schedule'->'emergency'='true'::jsonb,false) AS latest_emergency,
+            COALESCE(s.content->'schedule'->'available'='false'::jsonb,false) AS latest_unavailable
+        FROM daily_plans p JOIN locations l ON l.id=p.location_id
+        LEFT JOIN schedule_versions s ON s.location_id=p.location_id AND s.day=p.day
+          AND s.source=p.source AND s.region=p.region AND s.queue=p.queue AND s.checked_at>=p.checked_at
+        WHERE p.location_id=$1 AND l.owner_id=$2 AND p.day BETWEEN $3 AND $4
+          AND (p.day<>(now() AT TIME ZONE 'Europe/Kyiv')::date OR
+               (p.source=l.schedule_source AND p.region=l.region AND p.queue=l.queue)) ORDER BY p.day""",
+        location_id, owner_id, first_day, last_day)
 
 
 async def record_observation(pool, owner_id, location_id, event_key, source, raw_value, state, observed_at, valid_until):

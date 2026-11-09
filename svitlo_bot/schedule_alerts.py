@@ -145,6 +145,13 @@ async def _update_day(conn, location, day, result, previous_state, fetched_at, n
             fingerprint=EXCLUDED.fingerprint,revision=EXCLUDED.revision,content=EXCLUDED.content,
             checked_at=EXCLUDED.checked_at,fetched_at=EXCLUDED.fetched_at
     """, location['id'], day, location['schedule_source'], location['region'], location['queue'], fingerprint, revision, encoded, checked_at or now, fetched_at)
+    if result.get('available') is True and result.get('date') == day.isoformat():
+        await conn.execute("""INSERT INTO daily_plans(location_id,day,source,region,queue,content,checked_at,fetched_at)
+            VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
+            ON CONFLICT(location_id,day) DO UPDATE SET source=EXCLUDED.source,region=EXCLUDED.region,
+                queue=EXCLUDED.queue,content=EXCLUDED.content,checked_at=EXCLUDED.checked_at,fetched_at=EXCLUDED.fetched_at
+            WHERE daily_plans.checked_at<=EXCLUDED.checked_at""", location['id'], day, location['schedule_source'],
+            location['region'], location['queue'], encoded, checked_at or now, fetched_at)
     notify = False
     if changed:
         await conn.execute("""UPDATE notification_queue SET abandoned=true
