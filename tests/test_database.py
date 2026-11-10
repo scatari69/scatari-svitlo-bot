@@ -189,6 +189,38 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await pool.execute('DELETE FROM users WHERE id=$1', owner)
             await pool.close()
 
+    async def test_power_duration_retains_pre_restart_observation_without_filling_gap(self):
+        from datetime import datetime, timedelta, timezone
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id = 100028, None
+        try:
+            await db.remember_user(pool, owner, 'restart_counter')
+            await db.set_approval(pool, owner, True)
+            location_id = await db.add_location(pool, owner, 'Дім')
+            await db.add_self_recipient(pool, owner, location_id)
+            start = datetime.now(timezone.utc) - timedelta(minutes=10)
+            for key, state, seconds in [('off', 'OFF', 0), ('on', 'ON', 30),
+                                        ('restart', 'UNKNOWN', 90), ('resume', 'ON', 120), ('off_again', 'OFF', 180)]:
+                instant = start + timedelta(seconds=seconds)
+                await db.record_observation(pool, owner, location_id, key, 'zabbix', '', state, instant,
+                                            instant + timedelta(seconds=120))
+            text = await pool.fetchval("SELECT text FROM notification_queue WHERE location_id=$1 AND event_key='off_again'", location_id)
+            self.assertIn('Світло було (від останньої підтвердженої зміни): 2 хв', text)
+            self.assertNotIn('щонайменше: 1 хв', text)
+            self.assertIn('Під час відсутності зв’язку стан міг змінитися', text)
+            for key, state, seconds in [('restart_again', 'UNKNOWN', 240), ('resume_off', 'OFF', 270), ('on_again', 'ON', 330)]:
+                instant = start + timedelta(seconds=seconds)
+                await db.record_observation(pool, owner, location_id, key, 'zabbix', '', state, instant,
+                                            instant + timedelta(seconds=120))
+            text = await pool.fetchval("SELECT text FROM notification_queue WHERE location_id=$1 AND event_key='on_again'", location_id)
+            self.assertIn('Світла не було (від останньої підтвердженої зміни): 2 хв', text)
+            self.assertNotIn('щонайменше: 1 хв', text)
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
     async def test_saved_plan_is_scoped_to_owner_and_current_source(self):
         import json
         from datetime import datetime, timezone

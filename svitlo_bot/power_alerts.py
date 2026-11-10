@@ -75,7 +75,7 @@ def schedule_context(rows, instant, state='OFF'):
     return status, None
 
 
-def outage_message(on_duration, exact, status, next_on, state='OFF'):
+def outage_message(on_duration, exact, status, next_on, state='OFF', earlier_duration=None, earlier_exact=False):
     restoration = state == 'ON'
     if on_duration is None:
         elapsed = '🕑 Тривалість часу без світла невідома.' if restoration else '🕑 Тривалість часу зі світлом невідома.'
@@ -83,6 +83,11 @@ def outage_message(on_duration, exact, status, next_on, state='OFF'):
         amount = duration(int(on_duration.total_seconds() // 60))
         label = 'Світла не було' if restoration else 'Світло було'
         elapsed = f"🕑 {label}{'' if exact else ' щонайменше'}: {amount}"
+    if earlier_duration is not None:
+        amount = duration(int(earlier_duration.total_seconds() // 60))
+        label = 'останньої підтвердженої зміни' if earlier_exact else 'попереднього спостереження'
+        state_label = 'Світла не було' if restoration else 'Світло було'
+        elapsed = f"🕑 {state_label} (від {label}): {amount}\n⚠️ Під час відсутності зв’язку стан міг змінитися."
     labels = {
         'planned': '⚠️ Планове включення, відповідає графіку.' if restoration else '⚠️ Планове відключення відповідає графіку.',
         'unplanned': '⚠️ Включення не відповідає графіку.' if restoration else '⚠️ Відключення не відповідає графіку.',
@@ -94,19 +99,32 @@ def outage_message(on_duration, exact, status, next_on, state='OFF'):
     return f"{elapsed}\n\n{labels[status]}\n\n📅 {heading}:\n{next_on or '⚪ Невідомо за графіком.'}"
 
 
-async def outage_context(conn, location_id, instant, state='OFF'):
-    cursor, first, exact = instant, None, False
+async def outage_context(conn, location_id, instant, state='OFF', source=None):
+    cursor, first, earlier, exact, earlier_exact, interrupted = instant, None, None, False, False, False
     previous_state = 'OFF' if state == 'ON' else 'ON'
-    async for row in conn.cursor('SELECT state,observed_at,valid_until FROM observations WHERE location_id=$1 AND observed_at<$2 ORDER BY observed_at DESC', location_id, instant):
+    async for row in conn.cursor('SELECT state,source,observed_at,valid_until FROM observations WHERE location_id=$1 AND observed_at<$2 ORDER BY observed_at DESC', location_id, instant):
+        if source is not None and row['source'] != source:
+            break
         if row['valid_until'] < cursor:
-            break
+            interrupted = True
+        if row['state'] == 'UNKNOWN':
+            interrupted, cursor = True, row['observed_at']
+            continue
         if row['state'] != previous_state:
-            exact = row['state'] == state
+            if interrupted:
+                earlier_exact = earlier is not None and row['state'] == state and row['valid_until'] >= cursor
+            else:
+                exact = row['state'] == state
             break
-        first, cursor = row['observed_at'], row['observed_at']
+        if interrupted:
+            earlier = row['observed_at']
+        else:
+            first = row['observed_at']
+        cursor = row['observed_at']
     day = instant.astimezone(KYIV).date()
     rows = await conn.fetch("""SELECT s.day,s.content FROM schedule_versions s JOIN locations l ON l.id=s.location_id
         WHERE s.location_id=$1 AND s.day BETWEEN $2 AND $3 AND s.source=l.schedule_source AND s.region=l.region AND s.queue=l.queue
           AND s.checked_at >= now()-interval '35 minutes'""", location_id, day - timedelta(days=1), day + timedelta(days=1))
     status, next_on = schedule_context(rows, instant, state)
-    return outage_message(instant - first if first else None, exact, status, next_on, state)
+    return outage_message(instant - first if first else None, exact, status, next_on, state,
+                          instant - earlier if earlier else None, earlier_exact)

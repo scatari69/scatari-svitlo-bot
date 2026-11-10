@@ -376,7 +376,7 @@ async def record_observation(pool, owner_id, location_id, event_key, source, raw
                 if text:
                     is_power_change = (old, state) in (('ON', 'OFF'), ('OFF', 'ON'))
                     if is_power_change:
-                        text = await power_alerts.outage_context(conn, location_id, observed_at, state)
+                        text = await power_alerts.outage_context(conn, location_id, observed_at, state, source)
                     logging.warning('Стан моніторингу об’єкта %s: %s → %s', location_id, old, state)
                     await conn.execute("""
                         INSERT INTO notification_queue(location_id,event_key,chat_id,text,actual_generation,next_attempt)
