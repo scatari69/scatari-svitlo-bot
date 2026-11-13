@@ -221,6 +221,52 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await pool.execute('DELETE FROM users WHERE id=$1', owner)
             await pool.close()
 
+    async def test_address_alert_is_private_and_invalidated_on_removal(self):
+        import asyncio
+        import json
+        from unittest.mock import AsyncMock, patch
+        from cryptography.fernet import Fernet
+        from svitlo_bot import dtek_address
+        from svitlo_bot.notifications import deliver_one
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id = 100029, None
+        cipher = Fernet(Fernet.generate_key())
+        try:
+            await db.remember_user(pool, owner, 'address_test')
+            await db.set_approval(pool, owner, True)
+            location_id = await db.add_location(pool, owner, 'Секретна вулиця 77')
+            await db.add_self_recipient(pool, owner, location_id)
+            encrypted = cipher.encrypt(json.dumps({'city': 'Таємне', 'street': 'Секретна вулиця', 'house': '77'}).encode())
+            self.assertFalse(await db.set_address_source(pool, owner + 1, location_id, encrypted))
+            self.assertTrue(await db.set_address_source(pool, owner, location_id, encrypted))
+            with patch.object(dtek_address, 'lookup', AsyncMock(return_value={'kind': 'emergency', 'end': None})), \
+                    patch.object(dtek_address.asyncio, 'sleep', AsyncMock(side_effect=asyncio.CancelledError)):
+                with self.assertRaises(asyncio.CancelledError):
+                    await dtek_address.run(pool, None, cipher)
+            row = await pool.fetchrow("SELECT text FROM notification_queue WHERE location_id=$1 AND address_revision IS NOT NULL", location_id)
+            self.assertIsNotNone(row)
+            self.assertNotIn('Секретна', row['text'])
+            self.assertNotIn('77', row['text'])
+            self.assertNotIn('Таємне', row['text'])
+            bot = AsyncMock()
+            self.assertTrue(await deliver_one(pool, bot))
+            bot.send_message.assert_awaited_once()
+            await db.set_address_source(pool, owner, location_id, encrypted)
+            with patch.object(dtek_address, 'lookup', AsyncMock(return_value={'kind': 'emergency', 'end': None})), \
+                    patch.object(dtek_address.asyncio, 'sleep', AsyncMock(side_effect=asyncio.CancelledError)):
+                with self.assertRaises(asyncio.CancelledError):
+                    await dtek_address.run(pool, None, cipher)
+            self.assertEqual(await db.remove_address_source(pool, owner + 1, location_id), 'DELETE 0')
+            await db.remove_address_source(pool, owner, location_id)
+            bot.reset_mock()
+            self.assertTrue(await deliver_one(pool, bot))
+            bot.send_message.assert_not_awaited()
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
     async def test_saved_plan_is_scoped_to_owner_and_current_source(self):
         import json
         from datetime import datetime, timezone
@@ -343,7 +389,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             row = await db.get_location(pool, 100001, location_id)
             self.assertEqual((row["name"], row["schedule_source"], row["region"], row["queue"]),
                              ("Нова назва", 1, "kyiv", "1.1"))
-            self.assertEqual(await pool.fetchval("SELECT count(*) FROM schema_migrations"), 16)
+            self.assertEqual(await pool.fetchval("SELECT count(*) FROM schema_migrations"), 17)
         finally:
             await pool.execute("DELETE FROM locations WHERE id=$1 AND owner_id=$2", location_id, 100001)
             await pool.close()

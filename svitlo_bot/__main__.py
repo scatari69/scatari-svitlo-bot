@@ -20,7 +20,7 @@ from cryptography.fernet import InvalidToken
 from types import SimpleNamespace
 from uuid import uuid4
 
-from . import db, diagnostics, ha_worker, health, notifications, power_alerts, reports, report_scheduler, schedule_alerts, snmp, source_manager, zabbix_webhook, zabbix_worker
+from . import db, diagnostics, dtek_address, ha_worker, health, notifications, power_alerts, reports, report_scheduler, schedule_alerts, snmp, source_manager, zabbix_webhook, zabbix_worker
 from .monitoring import power_intervals
 from .statistics import Interval, calculate
 from .schedules import SOURCE_NAMES, URLS, ScheduleCache, schedule_for, schedule_url
@@ -87,6 +87,7 @@ router.callback_query.middleware(CallbackAccess())
 class Form(StatesGroup):
     location_name = State()
     location_rename = State()
+    dtek_address = State()
     recipient_id = State()
     zabbix_token = State()
     zabbix_on = State()
@@ -159,6 +160,7 @@ async def object_menu(message, pool, owner_id, location_id):
         ('📤 Надіслати графік', f'ui:sendlist:{location_id}'),
         ('📊 Статистика', f'ui:statsloc:{location_id}'),
         ('⚙️ Налаштувати графік', f'ui:loc:{location_id}'),
+        ('🏘 ДТЕК: відключення за адресою', f'ui:dtek:{location_id}'),
         ('📡 Джерело і тригер', f'ui:objectsources:{location_id}'),
         ('🔔 Отримувачі', f'ui:objectrec:{location_id}'),
         ('✏️ Перейменувати', f'ui:renameloc:{location_id}'),
@@ -254,6 +256,28 @@ async def receive_location_rename(message: Message, state: FSMContext, pool):
         updated = await db.rename_location(pool, message.from_user.id, location_id, name) if location_id else False
         await state.clear()
         await message.answer('Назву об’єкта змінено.' if updated else 'Об’єкт не знайдено.')
+
+
+@router.message(Form.dtek_address, F.chat.type == ChatType.PRIVATE, F.text)
+async def receive_dtek_address(message: Message, state: FSMContext, pool, source_cipher):
+    try:
+        await message.delete()
+    except TelegramAPIError:
+        await state.clear()
+        await message.answer('Не вдалося видалити повідомлення. Налаштування скасовано.')
+        return
+    context = await state.get_data()
+    await state.clear()
+    if not source_cipher or not await db.get_location(pool, message.from_user.id, context.get('dtek_location')):
+        await message.answer('Об’єкт або захищене сховище недоступні.')
+        return
+    parts = [part.strip() for part in message.text.split('|')]
+    if len(parts) != 3 or any(not part or len(part) > 120 or any(ord(c) < 32 for c in part) for part in parts):
+        await message.answer('Невірний формат. Відкрийте налаштування та повторіть введення.')
+        return
+    encrypted = source_cipher.encrypt(json.dumps(dict(zip(('city', 'street', 'house'), parts)), ensure_ascii=False).encode())
+    saved = await db.set_address_source(pool, message.from_user.id, context['dtek_location'], encrypted)
+    await message.answer('Адресне джерело збережено. ДТЕК буде перевірено автоматично.' if saved else 'Об’єкт не знайдено.')
 
 
 @router.message(Form.recipient_id, F.chat.type == ChatType.PRIVATE, F.text, ~F.text.startswith("/"), ~F.text.in_({"🛠 Адмін-меню", "📊 Статистика", "🔔 Сповіщення"}))
@@ -1086,6 +1110,24 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
         rows = await db.list_locations(pool, callback.from_user.id)
         await callback.message.answer("Оберіть об’єкт:" if rows else "Спочатку додайте об’єкт у налаштуваннях.",
             reply_markup=buttons([(row['name'], f"ui:loc:{row['id']}") for row in rows] + [("⬅️ Мої об’єкти", "ui:locations")]))
+    elif action in ('dtek', 'dtekset', 'dtekdel') and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
+        location_id = int(parts[2])
+        if not await db.get_location(pool, callback.from_user.id, location_id):
+            await callback.message.answer('Об’єкт не знайдено.')
+            return
+        if action == 'dtekset':
+            await state.update_data(dtek_location=location_id)
+            await state.set_state(Form.dtek_address)
+            await callback.message.answer('Введіть українською назви з сайту ДТЕК у форматі: населений пункт | вулиця | номер будинку. Повідомлення буде видалено, адресу буде зашифровано.')
+        elif action == 'dtekdel':
+            await db.remove_address_source(pool, callback.from_user.id, location_id)
+            await callback.message.answer('Адресне джерело видалено.')
+        else:
+            saved = await pool.fetchrow('SELECT checked_at FROM address_sources WHERE location_id=$1', location_id)
+            status = ('Остання успішна перевірка: ' + saved['checked_at'].astimezone(ZoneInfo('Europe/Kyiv')).strftime('%d.%m.%Y %H:%M')) if saved and saved['checked_at'] else ('Ще не перевірено.' if saved else 'Не налаштовано.')
+            await callback.message.answer(f'ДТЕК Київська область. Об’єкт №{location_id}. ' + status, reply_markup=buttons([
+                ('Налаштувати адресу', f'ui:dtekset:{location_id}'), ('Видалити адресу', f'ui:dtekdel:{location_id}'),
+                ('⬅️ До об’єкта', f'ui:object:{location_id}')]))
     elif action == 'loc' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
         location_id = int(parts[2])
         location = await db.get_location(pool, callback.from_user.id, location_id)
@@ -1701,7 +1743,7 @@ async def main() -> None:
             dispatcher = Dispatcher()
             dispatcher.include_router(router)
             sources = await db.active_monitoring_sources(pool)
-            if source_cipher is None and await db.monitoring_sources_exist(pool):
+            if source_cipher is None and (await db.monitoring_sources_exist(pool) or await pool.fetchval('SELECT EXISTS(SELECT 1 FROM address_sources)')):
                 raise SystemExit("Для збережених джерел потрібен SOURCE_ENCRYPTION_KEY.")
             legacy_location = int(config['HA_LOCATION_ID']) if all(config.values()) else int(z_config['ZABBIX_LOCATION_ID']) if all(z_config.values()) else None
             if any(row['location_id'] == legacy_location for row in sources):
@@ -1726,6 +1768,7 @@ async def main() -> None:
             scheduler = asyncio.create_task(report_scheduler.run(pool))
             schedule_cache = ScheduleCache(session)
             schedule_worker = asyncio.create_task(schedule_alerts.run(pool, schedule_cache))
+            address_worker = asyncio.create_task(dtek_address.run(pool, session, source_cipher)) if source_cipher else None
             manager = asyncio.create_task(source_manager.run(pool, source_session, source_cipher, allowed_zabbix, ha_session=ha_session, ha_allowed=allowed_ha, snmp_allowed=allowed_snmp, zabbix_wakes=zabbix_wakes)) if source_cipher else None
             webhook_runner = None
             polling = None
@@ -1740,7 +1783,7 @@ async def main() -> None:
                 polling = asyncio.create_task(dispatcher.start_polling(bot, pool=pool, schedules=schedule_cache,
                     source_cipher=source_cipher, allowed_zabbix=allowed_zabbix, source_session=source_session,
                     allowed_ha=allowed_ha, ha_session=ha_session, allowed_snmp=allowed_snmp))
-                supervised = {task for task in (polling, sender, scheduler, schedule_worker, worker, manager, heartbeat) if task}
+                supervised = {task for task in (polling, sender, scheduler, schedule_worker, address_worker, worker, manager, heartbeat) if task}
                 done, _ = await asyncio.wait(supervised, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     await task
@@ -1752,11 +1795,13 @@ async def main() -> None:
                 sender.cancel()
                 scheduler.cancel()
                 schedule_worker.cancel()
+                if address_worker:
+                    address_worker.cancel()
                 if polling:
                     polling.cancel()
                 if heartbeat:
                     heartbeat.cancel()
-                await asyncio.gather(*(task for task in (worker, polling, sender, scheduler, schedule_worker, manager, heartbeat) if task), return_exceptions=True)
+                await asyncio.gather(*(task for task in (worker, polling, sender, scheduler, schedule_worker, address_worker, manager, heartbeat) if task), return_exceptions=True)
                 if webhook_runner:
                     await webhook_runner.cleanup()
     finally:

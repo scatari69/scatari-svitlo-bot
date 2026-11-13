@@ -6,6 +6,24 @@ from svitlo_bot import db
 
 
 class BotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dtek_address_is_deleted_encrypted_and_not_echoed(self):
+        from unittest.mock import patch
+        from cryptography.fernet import Fernet
+        from svitlo_bot.__main__ import receive_dtek_address
+        message, state = AsyncMock(), AsyncMock()
+        message.text = 'Місто | Таємна вулиця | 77'
+        message.from_user.id = 42
+        state.get_data.return_value = {'dtek_location': 3}
+        cipher = Fernet(Fernet.generate_key())
+        with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value={'id': 3})), \
+                patch('svitlo_bot.__main__.db.set_address_source', AsyncMock(return_value=True)) as save:
+            await receive_dtek_address(message, state, object(), cipher)
+        message.delete.assert_awaited_once()
+        encrypted = save.await_args.args[3]
+        self.assertNotIn('Таємна'.encode(), encrypted)
+        self.assertIn('Таємна'.encode(), cipher.decrypt(encrypted))
+        self.assertNotIn('Таємна', message.answer.await_args.args[0])
+
     async def test_main_menu_has_shortcuts_and_notifications_open_recipients(self):
         from unittest.mock import patch
         from svitlo_bot.__main__ import menu, choose_location_message

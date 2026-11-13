@@ -16,7 +16,8 @@ async def deliver_one(pool, bot):
         async with conn.transaction():
             row = await conn.fetchrow("""
                 SELECT q.id, q.chat_id, q.event_key, q.text, q.attempts, q.report_kind, q.report_due, q.image, l.name,
-                       q.schedule_day, q.schedule_revision, q.schedule_deadline,
+                       q.schedule_day, q.schedule_revision, q.schedule_deadline, q.address_revision,
+                       (r.schedule_updates AND r.schedule_generation=q.actual_generation AND a.revision=q.address_revision) AS address_allowed,
                        (CASE WHEN q.schedule_deadline IS NULL THEN r.schedule_updates
                              ELSE r.schedule_warnings AND r.schedule_generation=q.schedule_recipient_generation END) AS schedule_allowed,
                        (s.revision=q.schedule_revision AND s.source=l.schedule_source AND s.region=l.region AND s.queue=l.queue) AS schedule_current,
@@ -29,6 +30,7 @@ async def deliver_one(pool, bot):
                        CASE q.report_kind WHEN 'day' THEN r.daily_since WHEN 'month' THEN r.monthly_since WHEN 'year' THEN r.yearly_since END AS report_since
                 FROM notification_queue q JOIN locations l ON l.id=q.location_id
                 LEFT JOIN schedule_versions s ON s.location_id=q.location_id AND s.day=q.schedule_day
+                LEFT JOIN address_sources a ON a.location_id=q.location_id
                 LEFT JOIN recipients r ON r.location_id=q.location_id AND r.chat_id=q.chat_id
                 LEFT JOIN users u ON u.id=q.chat_id LEFT JOIN users owner ON owner.id=l.owner_id
                 WHERE NOT q.delivered AND NOT q.abandoned AND q.next_attempt <= now()
@@ -37,7 +39,8 @@ async def deliver_one(pool, bot):
             if not row:
                 return False
             if (not row['allowed'] or not row['owner_allowed'] or
-                    (not row['report_kind'] and not row['schedule_day'] and not row['actual_allowed']) or
+                    (row['address_revision'] is not None and not row['address_allowed']) or
+                    (not row['report_kind'] and not row['schedule_day'] and row['address_revision'] is None and not row['actual_allowed']) or
                     (row['report_kind'] and (not row['report_since'] or row['report_since'] > row['report_due'])) or
                     (row['schedule_day'] and (not row['schedule_current'] or not row['schedule_allowed'] or row['schedule_expired'] or row['schedule_past']))):
                 await conn.execute("UPDATE notification_queue SET abandoned=true WHERE id=$1", row['id'])

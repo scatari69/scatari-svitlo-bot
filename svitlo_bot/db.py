@@ -209,6 +209,13 @@ async def connect(dsn: str) -> asyncpg.Pool:
                         WHERE content->'schedule'->'available'='true'::jsonb AND content->'schedule'->>'date'=day::text;
                     """)
                     await conn.execute("INSERT INTO schema_migrations(version) VALUES (16)")
+                if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 17)"):
+                    await conn.execute("""CREATE TABLE address_sources (
+                        location_id bigint PRIMARY KEY REFERENCES locations(id) ON DELETE CASCADE,
+                        address bytea NOT NULL, revision bigint NOT NULL DEFAULT 1,
+                        state text, checked_at timestamptz, next_check timestamptz NOT NULL DEFAULT now());
+                        ALTER TABLE notification_queue ADD COLUMN address_revision bigint;""")
+                    await conn.execute("INSERT INTO schema_migrations(version) VALUES (17)")
     except BaseException:
         await pool.close()
         raise
@@ -309,6 +316,20 @@ async def rename_location(pool, owner_id, location_id, name):
 async def set_schedule(pool, owner_id: int, location_id: int, source: int, region: str, queue: str) -> bool:
     result = await pool.execute("UPDATE locations SET schedule_source=$1, region=$2, queue=$3 WHERE id=$4 AND owner_id=$5", source, region, queue, location_id, owner_id)
     return result == "UPDATE 1"
+
+
+async def set_address_source(pool, owner_id, location_id, encrypted):
+    result = await pool.execute("""INSERT INTO address_sources(location_id,address)
+        SELECT id,$3 FROM locations WHERE id=$1 AND owner_id=$2
+        ON CONFLICT(location_id) DO UPDATE SET address=EXCLUDED.address,
+            revision=address_sources.revision+1,state=NULL,checked_at=NULL,next_check=now()""",
+        location_id, owner_id, encrypted)
+    return result in ('INSERT 0 1', 'UPDATE 1')
+
+
+async def remove_address_source(pool, owner_id, location_id):
+    return await pool.execute("""DELETE FROM address_sources a USING locations l
+        WHERE a.location_id=l.id AND l.owner_id=$1 AND l.id=$2""", owner_id, location_id)
 
 
 async def get_location(pool, owner_id: int, location_id: int):
