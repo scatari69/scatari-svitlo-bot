@@ -160,7 +160,6 @@ async def object_menu(message, pool, owner_id, location_id):
         ('📤 Надіслати графік', f'ui:sendlist:{location_id}'),
         ('📊 Статистика', f'ui:statsloc:{location_id}'),
         ('⚙️ Налаштувати графік', f'ui:loc:{location_id}'),
-        ('🏘 ДТЕК: відключення за адресою', f'ui:dtek:{location_id}'),
         ('📡 Джерело і тригер', f'ui:objectsources:{location_id}'),
         ('🔔 Отримувачі', f'ui:objectrec:{location_id}'),
         ('✏️ Перейменувати', f'ui:renameloc:{location_id}'),
@@ -1127,7 +1126,7 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
             status = ('Остання успішна перевірка: ' + saved['checked_at'].astimezone(ZoneInfo('Europe/Kyiv')).strftime('%d.%m.%Y %H:%M')) if saved and saved['checked_at'] else ('Ще не перевірено.' if saved else 'Не налаштовано.')
             await callback.message.answer(f'ДТЕК Київська область. Об’єкт №{location_id}. ' + status, reply_markup=buttons([
                 ('Налаштувати адресу', f'ui:dtekset:{location_id}'), ('Видалити адресу', f'ui:dtekdel:{location_id}'),
-                ('⬅️ До об’єкта', f'ui:object:{location_id}')]))
+                ('⬅️ До налаштувань графіка', f'ui:loc:{location_id}')]))
     elif action == 'loc' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
         location_id = int(parts[2])
         location = await db.get_location(pool, callback.from_user.id, location_id)
@@ -1136,7 +1135,7 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
             return
         await state.update_data(location_id=location_id)
         current = SOURCE_NAMES.get(location.get('schedule_source'), 'не налаштовано')
-        await callback.message.answer(f"Поточне джерело графіка: {current}\nОберіть джерело графіка:", reply_markup=buttons([(SOURCE_NAMES[i], f"ui:src:{i}") for i in (1, 2, 3)] + [("⬅️ До об’єкта", f"ui:object:{location_id}")]))
+        await callback.message.answer(f"Поточне джерело графіка: {current}\nОберіть джерело графіка:", reply_markup=buttons([(SOURCE_NAMES[i], f"ui:src:{i}") for i in (1, 2, 3)] + [('🏘 ДТЕК: відключення за адресою', f'ui:dtek:{location_id}'), ("⬅️ До об’єкта", f"ui:object:{location_id}")]))
     elif action == 'src' and len(parts) == 3 and parts[2] in ('1', '2', '3'):
         context = await state.get_data()
         if not context.get('location_id') or not await db.get_location(pool, callback.from_user.id, context['location_id']):

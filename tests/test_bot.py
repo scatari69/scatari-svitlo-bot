@@ -344,9 +344,25 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         keyboard = callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard
         actions = [row[0].callback_data for row in keyboard]
         self.assertIn('ui:loc:42', actions)
+        self.assertNotIn('ui:dtek:42', actions)
         self.assertIn('ui:objectsources:42', actions)
         self.assertIn('ui:objectrec:42', actions)
         self.assertIn('ui:sendlist:42', actions)
+
+    async def test_dtek_address_is_in_schedule_settings(self):
+        from unittest.mock import patch
+        callback, pool = AsyncMock(), AsyncMock()
+        callback.from_user.id = 777
+        callback.data = 'ui:loc:42'
+        with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value={'name': 'Дім'})):
+            await user_buttons(callback, AsyncMock(), pool, object())
+            actions = [row[0].callback_data for row in callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard]
+            self.assertIn('ui:dtek:42', actions)
+            callback.data = 'ui:dtek:42'
+            pool.fetchrow.return_value = None
+            await user_buttons(callback, AsyncMock(), pool, object())
+            actions = [row[0].callback_data for row in callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard]
+            self.assertIn('ui:loc:42', actions)
 
     async def test_source_menu_has_no_old_zabbix_archive(self):
         from unittest.mock import patch
