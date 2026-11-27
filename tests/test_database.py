@@ -162,27 +162,34 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 await db.record_observation(pool, owner, location_id, key, 'zabbix', '', state, instant,
                                             instant + timedelta(seconds=1 if state == 'UNKNOWN' else 120))
             await observe('on', 'ON', 0)
+            await pool.execute("""INSERT INTO notification_queue(location_id,event_key,chat_id,text,actual_generation)
+                SELECT location_id,'connection:old',chat_id,'⚠️ Стан електропостачання невідомий.',actual_generation
+                FROM recipients WHERE location_id=$1""", location_id)
+            bot = AsyncMock()
+            self.assertTrue(await deliver_one(pool, bot))
+            bot.send_message.assert_not_awaited()
+            self.assertTrue(await pool.fetchval("SELECT abandoned FROM notification_queue WHERE location_id=$1 AND event_key='connection:old'", location_id))
             await observe('restart', 'UNKNOWN', 60)
-            pending = await pool.fetchrow("SELECT * FROM notification_queue WHERE location_id=$1 AND event_key='connection:restart'", location_id)
-            self.assertGreater(pending['next_attempt'], datetime.now(timezone.utc) + timedelta(seconds=80))
+            self.assertEqual(await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1 AND NOT abandoned', location_id), 0)
             await observe('same', 'ON', 90)
-            self.assertTrue(await pool.fetchval('SELECT abandoned FROM notification_queue WHERE id=$1', pending['id']))
             self.assertEqual(await pool.fetchval("SELECT count(*) FROM notification_queue WHERE location_id=$1 AND event_key='same'", location_id), 0)
             intervals = await power_intervals(pool, owner, location_id, start, start + timedelta(seconds=100))
             self.assertEqual(calculate(intervals, start, start + timedelta(seconds=100)).unknown, timedelta(seconds=30))
             await observe('lost_again', 'UNKNOWN', 100)
             await observe('changed', 'OFF', 120)
-            self.assertTrue(await pool.fetchval("SELECT abandoned FROM notification_queue WHERE location_id=$1 AND event_key='connection:lost_again'", location_id))
-            self.assertIn('Світла немає', await pool.fetchval("SELECT text FROM notification_queue WHERE location_id=$1 AND event_key='changed'", location_id))
-            bot = AsyncMock()
+            self.assertIn('Електропостачання зникло', await pool.fetchval("SELECT text FROM notification_queue WHERE location_id=$1 AND event_key='changed'", location_id))
+            await pool.execute("UPDATE notification_queue SET text=text || $2 WHERE location_id=$1 AND event_key='changed'", location_id,
+                               '\n⚠️ Під час відсутності зв’язку стан міг змінитися.')
             self.assertTrue(await deliver_one(pool, bot))
+            self.assertNotIn('Під час відсутності зв’язку', bot.send_message.await_args.args[1])
             await observe('long_loss', 'UNKNOWN', 130)
-            await pool.execute("UPDATE notification_queue SET next_attempt=now()-interval '1 second' WHERE location_id=$1 AND event_key='connection:long_loss'", location_id)
-            self.assertTrue(await deliver_one(pool, bot))
             await observe('long_recovered', 'OFF', 230)
+            self.assertFalse(await deliver_one(pool, bot))
+            await observe('expiry_changed', 'ON', 400)
             self.assertTrue(await deliver_one(pool, bot))
-            self.assertEqual(bot.send_message.await_count, 3)
-            self.assertIn('Зв’язок відновлено', bot.send_message.await_args.args[1])
+            self.assertEqual(bot.send_message.await_count, 2)
+            self.assertIn('Електропостачання відновлено', bot.send_message.await_args.args[1])
+            self.assertNotIn('Під час відсутності зв’язку', bot.send_message.await_args.args[1])
         finally:
             if location_id is not None:
                 await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
@@ -207,7 +214,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             text = await pool.fetchval("SELECT text FROM notification_queue WHERE location_id=$1 AND event_key='off_again'", location_id)
             self.assertIn('Світло було (від останньої підтвердженої зміни): 2 хв', text)
             self.assertNotIn('щонайменше: 1 хв', text)
-            self.assertIn('Під час відсутності зв’язку стан міг змінитися', text)
+            self.assertNotIn('Під час відсутності зв’язку', text)
             for key, state, seconds in [('restart_again', 'UNKNOWN', 240), ('resume_off', 'OFF', 270), ('on_again', 'ON', 330)]:
                 instant = start + timedelta(seconds=seconds)
                 await db.record_observation(pool, owner, location_id, key, 'zabbix', '', state, instant,
@@ -215,6 +222,30 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             text = await pool.fetchval("SELECT text FROM notification_queue WHERE location_id=$1 AND event_key='on_again'", location_id)
             self.assertIn('Світла не було (від останньої підтвердженої зміни): 2 хв', text)
             self.assertNotIn('щонайменше: 1 хв', text)
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
+    async def test_source_reconfiguration_does_not_reuse_previous_state(self):
+        from datetime import datetime, timedelta, timezone
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id = 100030, None
+        try:
+            await db.remember_user(pool, owner, 'source_boundary')
+            await db.set_approval(pool, owner, True)
+            location_id = await db.add_location(pool, owner, 'Дім')
+            await db.add_self_recipient(pool, owner, location_id)
+            start = datetime.now(timezone.utc) - timedelta(minutes=3)
+            await db.record_observation(pool, owner, location_id, 'before', 'zabbix', '', 'ON', start, start + timedelta(minutes=2))
+            await db.set_monitoring_source(pool, owner, location_id, 'zabbix', {}, b'encrypted')
+            await pool.execute('UPDATE monitoring_sources SET created_at=$2 WHERE location_id=$1', location_id, start + timedelta(seconds=20))
+            for key, state, seconds in [('switch', 'UNKNOWN', 30), ('first', 'OFF', 40), ('later', 'ON', 50)]:
+                instant = start + timedelta(seconds=seconds)
+                await db.record_observation(pool, owner, location_id, key, 'zabbix', '', state, instant, instant + timedelta(minutes=2))
+            self.assertEqual(await pool.fetchval("SELECT count(*) FROM notification_queue WHERE location_id=$1 AND event_key='first'", location_id), 0)
+            self.assertIn('Електропостачання відновлено', await pool.fetchval("SELECT text FROM notification_queue WHERE location_id=$1 AND event_key='later'", location_id))
         finally:
             if location_id is not None:
                 await pool.execute('DELETE FROM locations WHERE id=$1', location_id)

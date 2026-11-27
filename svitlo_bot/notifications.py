@@ -38,7 +38,9 @@ async def deliver_one(pool, bot):
             """)
             if not row:
                 return False
-            if (not row['allowed'] or not row['owner_allowed'] or
+            if (row['event_key'].startswith('connection:') or
+                    row['text'].startswith(('⚠️ Стан електропостачання невідомий.', '🟢 Зв’язок відновлено.', '🔴 Зв’язок відновлено.')) or
+                    not row['allowed'] or not row['owner_allowed'] or
                     (row['address_revision'] is not None and not row['address_allowed']) or
                     (not row['report_kind'] and not row['schedule_day'] and row['address_revision'] is None and not row['actual_allowed']) or
                     (row['report_kind'] and (not row['report_since'] or row['report_since'] > row['report_due'])) or
@@ -48,7 +50,7 @@ async def deliver_one(pool, bot):
             if row['schedule_day'] and not row['schedule_fresh']:
                 await conn.execute("UPDATE notification_queue SET next_attempt=now()+interval '60 seconds' WHERE id=$1", row['id'])
                 return True
-            text, image = row['text'], row['image']
+            text, image = row['text'].replace('\n⚠️ Під час відсутності зв’язку стан міг змінитися.', ''), row['image']
             if row['schedule_deadline'] and ':warning:' in row['event_key']:
                 now = datetime.now(timezone.utc)
                 if row['schedule_deadline'] <= now:
