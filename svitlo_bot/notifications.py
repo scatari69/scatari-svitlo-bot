@@ -27,7 +27,7 @@ async def deliver_one(pool, bot):
                        (r.chat_id IS NOT NULL AND (q.chat_id < 0 OR q.chat_id=174100936 OR u.approved=true)) AS allowed,
                        (r.actual_enabled AND r.actual_generation=q.actual_generation) AS actual_allowed,
                        (l.owner_id=174100936 OR owner.approved=true) AS owner_allowed,
-                       CASE q.report_kind WHEN 'day' THEN r.daily_since WHEN 'month' THEN r.monthly_since WHEN 'year' THEN r.yearly_since END AS report_since
+                       CASE q.report_kind WHEN 'day' THEN r.daily_since WHEN 'week' THEN r.weekly_since WHEN 'month' THEN r.monthly_since WHEN 'year' THEN r.yearly_since END AS report_since
                 FROM notification_queue q JOIN locations l ON l.id=q.location_id
                 LEFT JOIN schedule_versions s ON s.location_id=q.location_id AND s.day=q.schedule_day
                 LEFT JOIN address_sources a ON a.location_id=q.location_id
@@ -69,7 +69,7 @@ async def deliver_one(pool, bot):
                 first_day = start.astimezone(reports.KYIV).date()
                 if row['report_kind'] == 'day':
                     plan = await reports.saved_plan(conn, owner_id, location_id, first_day)
-                elif row['report_kind'] == 'month':
+                elif row['report_kind'] in ('week', 'month'):
                     last_day = (end - timedelta(microseconds=1)).astimezone(reports.KYIV).date()
                     plan = await reports.saved_plans(conn, owner_id, location_id, first_day, last_day)
                 else:

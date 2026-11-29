@@ -420,7 +420,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             row = await db.get_location(pool, 100001, location_id)
             self.assertEqual((row["name"], row["schedule_source"], row["region"], row["queue"]),
                              ("Нова назва", 1, "kyiv", "1.1"))
-            self.assertEqual(await pool.fetchval("SELECT count(*) FROM schema_migrations"), 17)
+            self.assertEqual(await pool.fetchval("SELECT count(*) FROM schema_migrations"), 18)
         finally:
             await pool.execute("DELETE FROM locations WHERE id=$1 AND owner_id=$2", location_id, 100001)
             await pool.close()
@@ -638,6 +638,42 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             if location_id is not None:
                 await pool.execute('DELETE FROM locations WHERE id=$1 AND owner_id=$2', location_id, owner)
             await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
+    async def test_weekly_report_schedule_delivery_and_subscription(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+        from svitlo_bot import report_scheduler
+        from svitlo_bot.notifications import deliver_one
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id = 100031, None
+        start = datetime(2026, 11, 30, 7, 59, tzinfo=timezone.utc)
+        due = start + timedelta(minutes=1)
+        try:
+            await db.remember_user(pool, owner, 'weekly_test')
+            await db.set_approval(pool, owner, True)
+            location_id = await db.add_location(pool, owner, 'Дім')
+            await db.add_self_recipient(pool, owner, location_id)
+            await pool.execute('UPDATE users SET approved_at=$2 WHERE id=$1', owner, start - timedelta(days=1))
+            await pool.execute('UPDATE recipients SET daily_since=NULL,weekly_since=$2,monthly_since=NULL,yearly_since=NULL WHERE location_id=$1', location_id, start - timedelta(days=1))
+            await pool.execute("UPDATE scheduler_state SET last_check=$1 WHERE name='reports'", start)
+            self.assertEqual(await report_scheduler.schedule(pool, due), 1)
+            await pool.execute("UPDATE scheduler_state SET last_check=$1 WHERE name='reports'", start)
+            self.assertEqual(await report_scheduler.schedule(pool, due), 0)
+            bot = AsyncMock()
+            self.assertTrue(await deliver_one(pool, bot))
+            caption = bot.send_photo.await_args.kwargs['caption']
+            self.assertIn('23.11.2026 00:00 – 30.11.2026 00:00', caption)
+            self.assertIn('Немає даних', caption)
+            self.assertEqual(await pool.fetchval("SELECT count(*) FROM notification_queue WHERE location_id=$1 AND report_kind='week' AND delivered AND image IS NOT NULL", location_id), 1)
+            await db.toggle_report(pool, location_id, owner, 'week')
+            await pool.execute("UPDATE scheduler_state SET last_check=$1 WHERE name='reports'", start + timedelta(days=7))
+            self.assertEqual(await report_scheduler.schedule(pool, due + timedelta(days=7)), 0)
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.execute("UPDATE scheduler_state SET last_check=now() WHERE name='reports'")
             await pool.close()
 
     async def test_missed_reports_are_queued_once_and_delivered_with_images(self):

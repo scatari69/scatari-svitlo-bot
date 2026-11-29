@@ -156,7 +156,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         callback = AsyncMock()
         callback.from_user.id = 777
         callback.data = 'ui:notactual:42'
-        row = {'chat_id': 777, 'daily_since': True, 'monthly_since': True, 'yearly_since': True,
+        row = {'chat_id': 777, 'daily_since': True, 'weekly_since': True, 'monthly_since': True, 'yearly_since': True,
                'schedule_updates': True, 'schedule_warnings': True, 'actual_enabled': True, 'warning_minutes': 30}
         with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value={'name': 'Дім'})), \
              patch('svitlo_bot.__main__.db.list_recipients', AsyncMock(return_value=[row])), \
@@ -211,7 +211,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await admin_buttons(callback, AsyncMock(), pool)
         keyboard = callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard
         actions = [row[0].callback_data for row in keyboard if row[0].callback_data.startswith('adm:test:')]
-        self.assertEqual(len(actions), 13)
+        self.assertEqual(len(actions), 14)
+        self.assertIn('adm:test:report_week', actions)
         for action in actions:
             callback.data = action
             callback.message.answer.reset_mock()
@@ -299,6 +300,30 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         keyboard = callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard
         self.assertEqual([row[0].text for row in keyboard[:-1]], ['1.1', '2.1', '10.1', '18.1'])
         self.assertEqual(state.update_data.await_args.kwargs['queues'], ['1.1', '2.1', '10.1', '18.1'])
+
+    async def test_weekly_report_can_be_toggled_for_owner_and_channel(self):
+        from unittest.mock import patch
+        recipient = {'chat_id': 777, 'daily_since': True, 'weekly_since': True, 'monthly_since': True,
+                     'yearly_since': True, 'schedule_updates': True, 'schedule_warnings': True,
+                     'warning_minutes': 30, 'actual_enabled': True}
+        callback = AsyncMock()
+        callback.from_user.id, callback.data = 777, 'ui:notreport:42:week'
+        with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value={'name': 'Дім'})), \
+                patch('svitlo_bot.__main__.db.list_recipients', AsyncMock(return_value=[recipient])), \
+                patch('svitlo_bot.__main__.db.toggle_report', AsyncMock()) as toggle:
+            await user_buttons(callback, AsyncMock(), object(), object())
+            toggle.assert_awaited_once()
+            self.assertEqual(toggle.await_args.args[1:], (42, 777, 'week'))
+            actions = [row[0].callback_data for row in callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard]
+            self.assertIn('ui:notreport:42:week', actions)
+        callback.from_user.id, callback.data = 174100936, 'adm:toggle:42:777:week'
+        with patch('svitlo_bot.__main__.db.list_recipients', AsyncMock(return_value=[recipient])), \
+                patch('svitlo_bot.__main__.db.toggle_report', AsyncMock()) as toggle, \
+                patch('svitlo_bot.__main__.recipient_name', AsyncMock(return_value='Отримувач')):
+            await admin_buttons(callback, AsyncMock(), object())
+            self.assertEqual(toggle.await_args.args[1:], (42, 777, 'week'))
+            actions = [row[0].callback_data for row in callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard]
+            self.assertIn('adm:toggle:42:777:week', actions)
 
     async def test_delete_object_requires_confirmation_and_owner(self):
         from unittest.mock import patch
@@ -466,7 +491,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         callback.from_user.id = 174100936
         callback.bot.get_chat.return_value = SimpleNamespace(title='Чат будинку', full_name=None)
         callback.data = 'adm:target:42:-100123'
-        recipient = {'chat_id': -100123, 'daily_since': None, 'monthly_since': None, 'yearly_since': None,
+        recipient = {'chat_id': -100123, 'daily_since': None, 'weekly_since': None, 'monthly_since': None, 'yearly_since': None,
                      'schedule_updates': True, 'schedule_warnings': True, 'actual_enabled': True, 'warning_minutes': 30}
         with patch('svitlo_bot.__main__.db.list_recipients', AsyncMock(return_value=[recipient])), \
              patch('svitlo_bot.__main__.db.toggle_actual', AsyncMock()) as toggle:

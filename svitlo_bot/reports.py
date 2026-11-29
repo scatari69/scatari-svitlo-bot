@@ -47,7 +47,7 @@ def period(kind, current, previous=False):
     local = current.astimezone(KYIV)
     day = local.date()
     if kind == 'week':
-        first = day - timedelta(days=6 + 7 * int(previous))
+        first = day - timedelta(days=day.weekday() + 7 if previous else 6)
         last = first + timedelta(days=7)
     elif kind == 'day':
         first = day - timedelta(days=int(previous))

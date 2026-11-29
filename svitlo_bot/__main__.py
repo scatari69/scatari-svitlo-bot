@@ -1041,7 +1041,7 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
             await callback.message.answer('Особисті сповіщення не налаштовано. Для налаштування чатів і каналів відкрийте «Отримувачі» в картці об’єкта.')
             return
         if action == 'notreport':
-            if len(parts) != 4 or parts[3] not in ('day', 'month', 'year'):
+            if len(parts) != 4 or parts[3] not in ('day', 'week', 'month', 'year'):
                 return
             await db.toggle_report(pool, location_id, owner_id, parts[3])
         elif action == 'notschedule':
@@ -1061,7 +1061,7 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
                 await callback.message.answer('Отримувача не знайдено.')
                 return
         items = [(f"{'✅' if row[column] else '⬜'} {label}", f'ui:notreport:{location_id}:{kind}')
-                 for label, kind, column in [('Щодня', 'day', 'daily_since'), ('Щомісяця', 'month', 'monthly_since'), ('Щороку', 'year', 'yearly_since')]]
+                 for label, kind, column in [('Щодня', 'day', 'daily_since'), ('Щотижня', 'week', 'weekly_since'), ('Щомісяця', 'month', 'monthly_since'), ('Щороку', 'year', 'yearly_since')]]
         items.extend([(f"{'✅' if row['schedule_updates'] else '⬜'} Зміни графіка", f'ui:notschedule:{location_id}:updates'),
                       (f"{'✅' if row['schedule_warnings'] else '⬜'} Попередження", f'ui:notschedule:{location_id}:warnings'),
                       (f"{'✅' if row['actual_enabled'] else '⬜'} Фактичний стан", f'ui:notactual:{location_id}')])
@@ -1228,7 +1228,7 @@ async def send_test_notification(message, event):
         if event == 'schedule':
             results[today + timedelta(days=1)] = {'available': True, 'emergency': False, 'slots': slots}
         text = schedule_alerts.format_schedule_update(name, today, results)
-    elif event in ('report_day', 'report_month', 'report_year'):
+    elif event in ('report_day', 'report_week', 'report_month', 'report_year'):
         kind = event.removeprefix('report_')
         start, end, boundaries, labels = reports.period(kind, now, previous=True)
         span = end - start
@@ -1276,7 +1276,7 @@ async def admin_buttons(callback: CallbackQuery, state: FSMContext, pool):
             ('📅 Оновлення графіка', 'adm:test:schedule'), ('⚠️ Аварійні відключення', 'adm:test:emergency'),
             ('⚪ Графік не опубліковано', 'adm:test:unavailable'),
             ('⏰ Планове відключення', 'adm:test:warning_off'), ('⏰ Планове відновлення', 'adm:test:warning_on'),
-            ('📊 Щоденний звіт', 'adm:test:report_day'), ('📊 Щомісячний звіт', 'adm:test:report_month'),
+            ('📊 Щоденний звіт', 'adm:test:report_day'), ('📊 Щотижневий звіт', 'adm:test:report_week'), ('📊 Щомісячний звіт', 'adm:test:report_month'),
             ('📊 Щорічний звіт', 'adm:test:report_year'), ('⬅️ Адмін-меню', 'adm:menu')]))
     elif action == 'test' and len(parts) == 3:
         await send_test_notification(callback.message, parts[2])
@@ -1332,7 +1332,7 @@ async def admin_buttons(callback: CallbackQuery, state: FSMContext, pool):
             return
         location_id, chat_id = int(raw_location), int(raw_chat)
         if action == 'toggle':
-            if len(parts) != 5 or parts[4] not in ('day', 'month', 'year'):
+            if len(parts) != 5 or parts[4] not in ('day', 'week', 'month', 'year'):
                 return
             await db.toggle_report(pool, location_id, chat_id, parts[4])
         elif action == 'schedule':
@@ -1349,7 +1349,7 @@ async def admin_buttons(callback: CallbackQuery, state: FSMContext, pool):
             await callback.message.answer("Отримувача не знайдено.")
             return
         items = [(f"{'✅' if row[column] else '⬜'} {label}", f"adm:toggle:{location_id}:{chat_id}:{kind}")
-                 for label, kind, column in [('Щодня', 'day', 'daily_since'), ('Щомісяця', 'month', 'monthly_since'), ('Щороку', 'year', 'yearly_since')]]
+                 for label, kind, column in [('Щодня', 'day', 'daily_since'), ('Щотижня', 'week', 'weekly_since'), ('Щомісяця', 'month', 'monthly_since'), ('Щороку', 'year', 'yearly_since')]]
         items.extend([(f"{'✅' if row['schedule_updates'] else '⬜'} Зміни графіка", f"adm:schedule:{location_id}:{chat_id}:updates"),
                       (f"{'✅' if row['schedule_warnings'] else '⬜'} Попередження", f"adm:schedule:{location_id}:{chat_id}:warnings"),
                       (f"{'✅' if row['actual_enabled'] else '⬜'} Фактичний стан", f"adm:actual:{location_id}:{chat_id}")])

@@ -40,6 +40,18 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(start.year, 2023)  # Kyiv midnight on January 1 is in UTC on December 31.
         self.assertTrue(bounds)
 
+    def test_previous_calendar_week_handles_dst(self):
+        now = datetime(2026, 3, 30, 7, tzinfo=timezone.utc)
+        start, end, bounds, labels = reports.period('week', now, previous=True)
+        self.assertEqual(start.astimezone(reports.KYIV).date(), date(2026, 3, 23))
+        self.assertEqual(end.astimezone(reports.KYIV).date(), date(2026, 3, 30))
+        self.assertEqual(end - start, timedelta(hours=167))
+        self.assertEqual(len(labels), 7)
+        self.assertEqual(len(bounds), 8)
+        start, end, _, _ = reports.period('week', datetime(2026, 10, 26, 8, tzinfo=timezone.utc), previous=True)
+        self.assertEqual(start.astimezone(reports.KYIV).date(), date(2026, 10, 19))
+        self.assertEqual(end - start, timedelta(hours=169))
+
     def test_week_and_month_charts_cover_requested_calendar_days(self):
         from unittest.mock import patch
         from matplotlib.axes import Axes

@@ -216,6 +216,13 @@ async def connect(dsn: str) -> asyncpg.Pool:
                         state text, checked_at timestamptz, next_check timestamptz NOT NULL DEFAULT now());
                         ALTER TABLE notification_queue ADD COLUMN address_revision bigint;""")
                     await conn.execute("INSERT INTO schema_migrations(version) VALUES (17)")
+                if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 18)"):
+                    await conn.execute("""ALTER TABLE recipients ADD COLUMN weekly_since timestamptz DEFAULT now();
+                        UPDATE recipients SET weekly_since=NULL WHERE daily_since IS NULL AND monthly_since IS NULL AND yearly_since IS NULL;
+                        ALTER TABLE notification_queue DROP CONSTRAINT notification_queue_report_kind_check;
+                        ALTER TABLE notification_queue ADD CONSTRAINT notification_queue_report_kind_check
+                            CHECK (report_kind IN ('day', 'week', 'month', 'year'));""")
+                    await conn.execute("INSERT INTO schema_migrations(version) VALUES (18)")
     except BaseException:
         await pool.close()
         raise
@@ -469,7 +476,7 @@ async def recipient_location(pool, location_id):
 
 
 async def list_recipients(pool, location_id):
-    return await pool.fetch("SELECT chat_id, daily_since, monthly_since, yearly_since, schedule_updates, schedule_warnings, warning_minutes, actual_enabled FROM recipients WHERE location_id=$1 ORDER BY chat_id", location_id)
+    return await pool.fetch("SELECT chat_id, daily_since, weekly_since, monthly_since, yearly_since, schedule_updates, schedule_warnings, warning_minutes, actual_enabled FROM recipients WHERE location_id=$1 ORDER BY chat_id", location_id)
 
 
 async def toggle_actual(pool, location_id, chat_id):
@@ -478,7 +485,7 @@ async def toggle_actual(pool, location_id, chat_id):
 
 
 async def toggle_report(pool, location_id, chat_id, kind):
-    columns = {'day': 'daily_since', 'month': 'monthly_since', 'year': 'yearly_since'}
+    columns = {'day': 'daily_since', 'week': 'weekly_since', 'month': 'monthly_since', 'year': 'yearly_since'}
     column = columns[kind]
     return await pool.fetchrow(f"UPDATE recipients SET {column}=CASE WHEN {column} IS NULL THEN now() ELSE NULL END WHERE location_id=$1 AND chat_id=$2 RETURNING {column}", location_id, chat_id)
 

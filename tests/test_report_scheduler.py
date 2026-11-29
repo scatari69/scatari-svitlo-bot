@@ -18,3 +18,8 @@ class ScheduleTests(unittest.TestCase):
         end = datetime(2026, 7, 1, 8, 1, tzinfo=timezone.utc)
         jobs = list(due_reports(start, end))
         self.assertEqual([(kind, when.hour) for kind, when in jobs], [('day', 7), ('month', 8)])
+
+    def test_weekly_report_is_due_monday_at_ten_kyiv(self):
+        start = datetime(2026, 3, 30, 6, 59, tzinfo=timezone.utc)
+        end = datetime(2026, 3, 30, 7, 1, tzinfo=timezone.utc)
+        self.assertEqual([(kind, due.hour) for kind, due in due_reports(start, end)], [('day', 7), ('week', 7)])

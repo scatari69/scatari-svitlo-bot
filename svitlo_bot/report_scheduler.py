@@ -14,6 +14,8 @@ def due_reports(start, end):
     last = end.astimezone(KYIV).date()
     while day <= last:
         candidates = [('day', 10)]
+        if day.weekday() == 0:
+            candidates.append(('week', 10))
         if day.day == 1:
             candidates.append(('month', 11))
             if day.month == 1:
@@ -42,7 +44,7 @@ async def schedule(pool, now=None):
                     LEFT JOIN users u ON u.id=r.chat_id LEFT JOIN users owner ON owner.id=l.owner_id
                     WHERE (l.owner_id=174100936 OR (owner.approved=true AND owner.approved_at <= $3))
                       AND (r.chat_id < 0 OR r.chat_id=174100936 OR (u.approved=true AND u.approved_at <= $3))
-                      AND CASE $2 WHEN 'day' THEN r.daily_since WHEN 'month' THEN r.monthly_since ELSE r.yearly_since END <= $3
+                      AND CASE $2 WHEN 'day' THEN r.daily_since WHEN 'week' THEN r.weekly_since WHEN 'month' THEN r.monthly_since ELSE r.yearly_since END <= $3
                     ON CONFLICT DO NOTHING
                 """, event_key, kind, due)
                 count += int(result.split()[-1])
