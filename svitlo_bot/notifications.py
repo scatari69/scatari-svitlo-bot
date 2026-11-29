@@ -50,7 +50,8 @@ async def deliver_one(pool, bot):
             if row['schedule_day'] and not row['schedule_fresh']:
                 await conn.execute("UPDATE notification_queue SET next_attempt=now()+interval '60 seconds' WHERE id=$1", row['id'])
                 return True
-            text, image = row['text'].replace('\n⚠️ Під час відсутності зв’язку стан міг змінитися.', ''), row['image']
+            text = row['text'].replace('\n⚠️ Під час відсутності зв’язку стан міг змінитися.', '').replace(' (від останньої підтвердженої зміни)', '')
+            image = row['image']
             if row['schedule_deadline'] and ':warning:' in row['event_key']:
                 now = datetime.now(timezone.utc)
                 if row['schedule_deadline'] <= now:

@@ -289,6 +289,17 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(save.await_args.args[1:], (777, 42, 3, 'lviv:operator', '1.1'))
         self.assertTrue(schedules.get.await_args_list[1].args[0].endswith('/lviv/shutdowns'))
 
+    async def test_schedule_queue_selection_uses_only_selected_api_and_numeric_order(self):
+        callback, state, schedules = AsyncMock(), AsyncMock(), AsyncMock()
+        callback.data, callback.from_user.id = 'ui:region:0', 777
+        state.get_data.return_value = {'source': 1, 'regions': ['dnipro-dnem'], 'location_id': 42}
+        queues = {'10.1': {}, '2.1': {}, '18.1': {}, '1.1': {}}
+        schedules.get.return_value = ({'regions': [{'cpu': 'dnipro-dnem', 'schedule': queues}]}, None, False)
+        await user_buttons(callback, state, object(), schedules)
+        keyboard = callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard
+        self.assertEqual([row[0].text for row in keyboard[:-1]], ['1.1', '2.1', '10.1', '18.1'])
+        self.assertEqual(state.update_data.await_args.kwargs['queues'], ['1.1', '2.1', '10.1', '18.1'])
+
     async def test_delete_object_requires_confirmation_and_owner(self):
         from unittest.mock import patch
         callback = AsyncMock()
@@ -480,6 +491,30 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pool.fetchrow.await_args.args[1:], (123, 42))
         schedules.get.assert_not_awaited()
 
+    async def test_schedule_warns_when_configured_queue_no_longer_exists(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from zoneinfo import ZoneInfo
+        today = datetime.now(ZoneInfo('Europe/Kyiv')).date().isoformat()
+        data = {'date_today': today, 'regions': [{'cpu': 'dnipro-dnem', 'schedule': {'18.1': {today: {'00:00': 1}}}}]}
+        message = AsyncMock()
+        message.text, message.from_user.id = '/schedule 123', 42
+        location = {'name': 'Дім', 'schedule_source': 1, 'region': 'dnipro-dnem', 'queue': '18.2'}
+        schedules = AsyncMock()
+        schedules.get.return_value = (data, datetime.now(timezone.utc), False)
+        with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value=location)):
+            await show_schedule(message, object(), schedules)
+        self.assertIn('Налаштованої черги немає в джерелі', message.answer.await_args.args[0])
+        schedules.get.return_value = (data, datetime.now(timezone.utc), True)
+        with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value=location)):
+            await show_schedule(message, object(), schedules)
+        self.assertNotIn('Налаштованої черги немає в джерелі', message.answer.await_args.args[0])
+        data['regions'][0]['emergency'] = True
+        schedules.get.return_value = (data, datetime.now(timezone.utc), False)
+        with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value=location)):
+            await show_schedule(message, object(), schedules)
+        self.assertNotIn('Налаштованої черги немає в джерелі', message.answer.await_args.args[0])
+
     async def test_schedule_uses_saved_version_during_api_failure(self):
         from datetime import datetime, timezone
         from unittest.mock import patch
@@ -573,7 +608,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         callback = AsyncMock()
         callback.from_user.id = 42
         callback.data = 'ui:loc:1'
-        for source, label in ((3, 'Alerts Energy'), (None, 'не налаштовано')):
+        for source, label in ((1, 'Svitlo Live — новий API'), (3, 'Alerts Energy'), (None, 'не налаштовано')):
             with patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value={'name': 'Дім', 'schedule_source': source})):
                 await user_buttons(callback, AsyncMock(), object(), AsyncMock())
             self.assertIn(f'Поточне джерело графіка: {label}', callback.message.answer.await_args.args[0])

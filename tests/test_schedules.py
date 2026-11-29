@@ -51,6 +51,16 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 decode_schedule(data)
 
+    def test_region_aliases_keep_saved_settings_and_prefer_exact_match(self):
+        day = date(2026, 11, 7)
+        data = {'regions': [{'cpu': 'kharkivska-oblast', 'schedule': {'18.1': {day.isoformat(): {'00:00': 2}}}},
+                            {'cpu': 'harkivska-oblast', 'schedule': {'18.1': {day.isoformat(): {'00:00': 1}}}}]}
+        self.assertEqual(schedule_for(data, 'harkivska-oblast', '18.1', day)['slots']['00:00'], 'ON')
+        data['regions'].pop()
+        self.assertEqual(schedule_for(data, 'harkivska-oblast', '18.1', day)['slots']['00:00'], 'OFF')
+        self.assertFalse(schedule_for(data, 'harkivska-oblast', '18.2', day)['available'])
+        self.assertIsNone(schedule_for(data, 'other', '18.1', day))
+
     def test_malformed_slot_never_becomes_known_power(self):
         data = {'regions': [{'cpu': 'x', 'schedule': {'1': {'2026-11-07': {'00:00': True, '00:30': '2', '01:00': []}}}}]}
         result = schedule_for(data, 'x', '1', date(2026, 11, 7))

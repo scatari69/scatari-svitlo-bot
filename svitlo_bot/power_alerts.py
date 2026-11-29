@@ -85,9 +85,9 @@ def outage_message(on_duration, exact, status, next_on, state='OFF', earlier_dur
         elapsed = f"🕑 {label}{'' if exact else ' щонайменше'}: {amount}"
     if earlier_duration is not None:
         amount = duration(int(earlier_duration.total_seconds() // 60))
-        label = 'останньої підтвердженої зміни' if earlier_exact else 'попереднього спостереження'
         state_label = 'Світла не було' if restoration else 'Світло було'
-        elapsed = f"🕑 {state_label} (від {label}): {amount}"
+        qualifier = '' if earlier_exact else ' (від попереднього спостереження)'
+        elapsed = f"🕑 {state_label}{qualifier}: {amount}"
     labels = {
         'planned': '⚠️ Планове включення, відповідає графіку.' if restoration else '⚠️ Планове відключення відповідає графіку.',
         'unplanned': '⚠️ Включення не відповідає графіку.' if restoration else '⚠️ Відключення не відповідає графіку.',

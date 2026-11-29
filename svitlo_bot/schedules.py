@@ -18,7 +18,14 @@ URLS = (
 )
 
 
-SOURCE_NAMES = {1: "Джерело 1 (DTEK API)", 2: "Джерело 2 (Svitlo Proxy)", 3: "Alerts Energy"}
+SOURCE_NAMES = {1: "Svitlo Live — новий API", 2: "Svitlo Live — попередній API", 3: "Alerts Energy"}
+
+REGION_ALIASES = {
+    'harkivska-oblast': 'kharkivska-oblast',
+    'hmelnitska-oblast': 'khmelnytska-oblast',
+    'chernigivska-oblast': 'chernihivska-oblast',
+    'jitomirska-oblast': 'zhytomyrska-oblast',
+}
 
 
 def schedule_url(source: int, region: str = '') -> str:
@@ -115,8 +122,18 @@ def decode_alerts(payload: object, area: str) -> dict:
     return {'date_today': today.isoformat(), 'regions': list(regions.values())}
 
 
+def region_for(data: dict, region_id: str) -> dict | None:
+    regions = data['regions']
+    region = next((r for r in regions if isinstance(r, dict) and r.get('cpu') == region_id), None)
+    if region is not None:
+        return region
+    aliases = {**REGION_ALIASES, **{value: key for key, value in REGION_ALIASES.items()}}
+    alternate = aliases.get(region_id)
+    return next((r for r in regions if isinstance(r, dict) and r.get('cpu') == alternate), None) if alternate else None
+
+
 def schedule_for(data: dict, region_id: str, queue: str, day: date) -> dict | None:
-    region = next((r for r in data["regions"] if isinstance(r, dict) and r.get("cpu") == region_id), None)
+    region = region_for(data, region_id)
     if region is None:
         return None
     schedules = region.get("schedule")

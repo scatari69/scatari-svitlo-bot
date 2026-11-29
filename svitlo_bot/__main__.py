@@ -23,7 +23,7 @@ from uuid import uuid4
 from . import db, diagnostics, dtek_address, ha_worker, health, notifications, power_alerts, reports, report_scheduler, schedule_alerts, snmp, source_manager, zabbix_webhook, zabbix_worker
 from .monitoring import power_intervals
 from .statistics import Interval, calculate
-from .schedules import SOURCE_NAMES, URLS, ScheduleCache, schedule_for, schedule_url
+from .schedules import SOURCE_NAMES, URLS, ScheduleCache, region_for, schedule_for, schedule_url
 from .zabbix import ZabbixClient, ZabbixError
 from .network import SafeResolver, no_redirect_trace, normalize_origin, validate_origin
 
@@ -1180,7 +1180,8 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
             return
         region = next((r for r in data['regions'] if isinstance(r, dict) and r.get('cpu') == region_id), None)
         choices = region.get('schedule') if region else None
-        queues = list(choices) if isinstance(choices, dict) else []
+        queues = sorted(choices, key=lambda value: [(0, int(part)) if part.isdigit() else (1, part.casefold())
+                                                     for part in re.split(r'(\d+)', value)]) if isinstance(choices, dict) else []
         await state.update_data(region=region_id, queues=queues)
         await callback.message.answer(("⚠️ Дані можуть бути застарілими.\n" if stale else "") + "Оберіть чергу:" if queues else "Черги недоступні.",
             reply_markup=buttons([(str(queue), f"ui:queue:{i}") for i, queue in enumerate(queues)] + [("⬅️ До джерела", f"ui:src:{context['source']}")]))
@@ -1649,6 +1650,11 @@ async def show_schedule(message: Message, pool, schedules, target_chat_id=None) 
         details.append("Отримано: " + fetched.astimezone(ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M") + (" ⚠️ джерело недоступне, дані можуть бути застарілими" if stale else ""))
         if data.get('date_today') != today.isoformat():
             details.append("⚠️ Дата даних джерела не відповідає сьогоднішній; графік може бути застарілим.")
+        region = region_for(data, location['region'])
+        queues = region.get('schedule') if region else None
+        if (not stale and data.get('date_today') == today.isoformat() and isinstance(queues, dict) and queues
+                and region.get('emergency') is not True and not region.get('emergency_days') and location['queue'] not in queues):
+            details.append('⚠️ Налаштованої черги немає в джерелі. Оберіть актуальну чергу в налаштуваннях графіка.')
         results = {day: schedule_for(data, location['region'], location['queue'], day) for day in days}
     text = schedule_alerts.format_schedule_update(f"{location['name']} — черга {location['queue']}", today, results,
         heading='📅 ГРАФІК ВІДКЛЮЧЕНЬ', details=details, day_notes=notes)

@@ -212,7 +212,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 await db.record_observation(pool, owner, location_id, key, 'zabbix', '', state, instant,
                                             instant + timedelta(seconds=120))
             text = await pool.fetchval("SELECT text FROM notification_queue WHERE location_id=$1 AND event_key='off_again'", location_id)
-            self.assertIn('Світло було (від останньої підтвердженої зміни): 2 хв', text)
+            self.assertIn('Світло було: 2 хв', text)
             self.assertNotIn('щонайменше: 1 хв', text)
             self.assertNotIn('Під час відсутності зв’язку', text)
             for key, state, seconds in [('restart_again', 'UNKNOWN', 240), ('resume_off', 'OFF', 270), ('on_again', 'ON', 330)]:
@@ -220,7 +220,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 await db.record_observation(pool, owner, location_id, key, 'zabbix', '', state, instant,
                                             instant + timedelta(seconds=120))
             text = await pool.fetchval("SELECT text FROM notification_queue WHERE location_id=$1 AND event_key='on_again'", location_id)
-            self.assertIn('Світла не було (від останньої підтвердженої зміни): 2 хв', text)
+            self.assertIn('Світла не було: 2 хв', text)
             self.assertNotIn('щонайменше: 1 хв', text)
         finally:
             if location_id is not None:

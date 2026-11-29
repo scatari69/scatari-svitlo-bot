@@ -64,6 +64,10 @@ class PowerAlertTests(unittest.TestCase):
         self.assertIn('Планове відключення відповідає графіку', text)
         self.assertIn('🟢 22:30–24:00', text)
         self.assertIn('щонайменше: 27 хв', outage_message(timedelta(minutes=27), False, 'emergency', None))
+        for state, label in [('OFF', 'Світло було'), ('ON', 'Світла не було')]:
+            text = outage_message(None, False, 'unknown', None, state, timedelta(minutes=27), True)
+            self.assertIn(f'{label}: 27 хв', text)
+            self.assertNotIn('останньої підтвердженої зміни', text)
         self.assertIn('аварійні відключення', outage_message(None, False, 'emergency', None))
 
 
