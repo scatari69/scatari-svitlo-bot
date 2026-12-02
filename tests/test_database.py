@@ -921,6 +921,12 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await deliver_one(pool, bot))
             self.assertIn('ОНОВЛЕННЯ ГРАФІКА', bot.send_message.await_args.args[1])
             self.assertIn('ЗАВТРА', bot.send_message.await_args.args[1])
+            await pool.execute("""INSERT INTO notification_queue(location_id,event_key,chat_id,text,schedule_day,schedule_revision)
+                SELECT $1,'legacy_schedule',chat_id,$2,$3,$4 FROM recipients WHERE location_id=$1""",
+                location_id, 'СЬОГОДНІ\n\n📅 ЗАВТРА (03.12.2026)\n⚠️ Аварійні відключення\n⚪ Графік не опубліковано.',
+                today, await pool.fetchval('SELECT revision FROM schedule_versions WHERE location_id=$1 AND day=$2', location_id, today))
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertNotIn('ЗАВТРА', bot.send_message.await_args.args[1])
         finally:
             if location_id is not None:
                 await pool.execute('DELETE FROM locations WHERE id=$1', location_id)

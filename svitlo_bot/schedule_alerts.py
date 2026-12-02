@@ -91,7 +91,7 @@ def format_schedule_update(name, today, results, heading='❗️ ОНОВЛЕН�
     parts.append(current)
     tomorrow = today + timedelta(days=1)
     next_day = results.get(tomorrow)
-    if next_day and (next_day['available'] or next_day['emergency']):
+    if next_day and next_day['available']:
         following = format_schedule_day(tomorrow, 'ЗАВТРА', next_day)
         if tomorrow in day_notes:
             following += '\n' + day_notes[tomorrow]

@@ -52,6 +52,10 @@ async def deliver_one(pool, bot):
                 await conn.execute("UPDATE notification_queue SET next_attempt=now()+interval '60 seconds' WHERE id=$1", row['id'])
                 return True
             text = row['text'].replace('\n⚠️ Під час відсутності зв’язку стан міг змінитися.', '').replace(' (від останньої підтвердженої зміни)', '')
+            if row['schedule_day'] and row['schedule_deadline'] is None and not row['emergency_alert']:
+                before, marker, tomorrow = text.partition('\n\n📅 ЗАВТРА (')
+                if marker and '\n⚪ Графік не опубліковано.' in tomorrow:
+                    text = before
             image = row['image']
             if row['schedule_deadline'] and ':warning:' in row['event_key']:
                 now = datetime.now(timezone.utc)

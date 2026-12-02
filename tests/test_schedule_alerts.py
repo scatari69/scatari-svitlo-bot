@@ -27,8 +27,9 @@ class ScheduleAlertTests(unittest.TestCase):
         self.assertIn('ЗАВТРА (08.11.2026)\n❌ Без світла 0 хв\n💡 Зі світлом 24 год', text)
         self.assertIn('💡 Зі світлом 24 год\n\n🟢', text)
         self.assertIn('🟢 00:00 ━ 00:00 (24 год)', text)
-        text = format_schedule_update('Дім', today, {today: current, tomorrow: {'available': False, 'emergency': False}})
-        self.assertNotIn('ЗАВТРА', text)
+        for emergency in (False, True):
+            text = format_schedule_update('Дім', today, {today: current, tomorrow: {'available': False, 'emergency': emergency}})
+            self.assertNotIn('ЗАВТРА', text)
 
     def test_emergency_and_dst_are_explained(self):
         day = date(2026, 10, 25)
