@@ -16,9 +16,10 @@ async def deliver_one(pool, bot):
         async with conn.transaction():
             row = await conn.fetchrow("""
                 SELECT q.id, q.chat_id, q.event_key, q.text, q.attempts, q.report_kind, q.report_due, q.image, l.name,
-                       q.schedule_day, q.schedule_revision, q.schedule_deadline, q.address_revision,
-                       (r.schedule_updates AND r.schedule_generation=q.actual_generation AND a.revision=q.address_revision) AS address_allowed,
-                       (CASE WHEN q.schedule_deadline IS NULL THEN r.schedule_updates
+                       q.schedule_day, q.schedule_revision, q.schedule_deadline, q.address_revision, q.emergency_alert,
+                       ((CASE WHEN q.emergency_alert THEN l.emergency_notifications ELSE r.schedule_updates AND r.schedule_generation=q.actual_generation END)
+                           AND a.revision=q.address_revision) AS address_allowed,
+                       (CASE WHEN q.emergency_alert THEN l.emergency_notifications WHEN q.schedule_deadline IS NULL THEN r.schedule_updates
                              ELSE r.schedule_warnings AND r.schedule_generation=q.schedule_recipient_generation END) AS schedule_allowed,
                        (s.revision=q.schedule_revision AND s.source=l.schedule_source AND s.region=l.region AND s.queue=l.queue) AS schedule_current,
                        (s.checked_at >= now()-interval '35 minutes') AS schedule_fresh,

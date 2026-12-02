@@ -380,10 +380,22 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         keyboard = callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard
         actions = [row[0].callback_data for row in keyboard]
         self.assertIn('ui:loc:42', actions)
+        self.assertIn('ui:emergency:42', actions)
         self.assertNotIn('ui:dtek:42', actions)
         self.assertIn('ui:objectsources:42', actions)
         self.assertIn('ui:objectrec:42', actions)
         self.assertIn('ui:sendlist:42', actions)
+
+    async def test_object_emergency_toggle_checks_owner(self):
+        from unittest.mock import patch
+        callback = AsyncMock()
+        callback.from_user.id, callback.data = 777, 'ui:emergency:42'
+        with patch('svitlo_bot.__main__.db.toggle_emergency_notifications', AsyncMock(return_value=False)) as toggle, \
+                patch('svitlo_bot.__main__.db.get_location', AsyncMock(return_value={'name': 'Дім', 'emergency_notifications': False})):
+            await user_buttons(callback, AsyncMock(), object(), object())
+            self.assertEqual(toggle.await_args.args[1:], (777, 42))
+            labels = [row[0].text for row in callback.message.answer.await_args.kwargs['reply_markup'].inline_keyboard]
+            self.assertIn('⬜ Екстрені відключення', labels)
 
     async def test_dtek_address_is_in_schedule_settings(self):
         from unittest.mock import patch

@@ -223,6 +223,11 @@ async def connect(dsn: str) -> asyncpg.Pool:
                         ALTER TABLE notification_queue ADD CONSTRAINT notification_queue_report_kind_check
                             CHECK (report_kind IN ('day', 'week', 'month', 'year'));""")
                     await conn.execute("INSERT INTO schema_migrations(version) VALUES (18)")
+                if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 19)"):
+                    await conn.execute("""ALTER TABLE locations ADD COLUMN emergency_notifications boolean NOT NULL DEFAULT true,
+                            ADD COLUMN emergency_state boolean;
+                        ALTER TABLE notification_queue ADD COLUMN emergency_alert boolean NOT NULL DEFAULT false;""")
+                    await conn.execute("INSERT INTO schema_migrations(version) VALUES (19)")
     except BaseException:
         await pool.close()
         raise
@@ -321,7 +326,9 @@ async def rename_location(pool, owner_id, location_id, name):
 
 
 async def set_schedule(pool, owner_id: int, location_id: int, source: int, region: str, queue: str) -> bool:
-    result = await pool.execute("UPDATE locations SET schedule_source=$1, region=$2, queue=$3 WHERE id=$4 AND owner_id=$5", source, region, queue, location_id, owner_id)
+    result = await pool.execute("""UPDATE locations SET emergency_state=CASE WHEN (schedule_source,region,queue)
+        IS DISTINCT FROM ($1::smallint,$2::text,$3::text) THEN NULL ELSE emergency_state END,
+        schedule_source=$1, region=$2, queue=$3 WHERE id=$4 AND owner_id=$5""", source, region, queue, location_id, owner_id)
     return result == "UPDATE 1"
 
 
@@ -340,7 +347,19 @@ async def remove_address_source(pool, owner_id, location_id):
 
 
 async def get_location(pool, owner_id: int, location_id: int):
-    return await pool.fetchrow("SELECT name, schedule_source, region, queue FROM locations WHERE id=$1 AND owner_id=$2", location_id, owner_id)
+    return await pool.fetchrow("SELECT name, schedule_source, region, queue, emergency_notifications FROM locations WHERE id=$1 AND owner_id=$2", location_id, owner_id)
+
+
+async def toggle_emergency_notifications(pool, owner_id, location_id):
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute('SELECT pg_advisory_xact_lock($1)', location_id)
+            result = await conn.fetchval('''UPDATE locations SET emergency_notifications=NOT emergency_notifications
+                WHERE id=$1 AND owner_id=$2 RETURNING emergency_notifications''', location_id, owner_id)
+            if result is False:
+                await conn.execute('''UPDATE notification_queue SET abandoned=true WHERE location_id=$1
+                    AND emergency_alert AND NOT delivered AND NOT abandoned''', location_id)
+            return result
 
 
 async def saved_schedule(pool, owner_id, location_id, day):

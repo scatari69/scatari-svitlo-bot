@@ -147,6 +147,7 @@ def schedule_for(data: dict, region_id: str, queue: str, day: date) -> dict | No
     values = {f"{hour:02d}:{minute:02d}": slot_state(f"{hour:02d}:{minute:02d}")
               for hour in range(24) for minute in (0, 30)}
     return {"date": day.isoformat(), "emergency": region.get("emergency") is True or day.isoformat() in region.get("emergency_days", {}).get(queue, []),
+            "emergency_known": type(region.get('emergency')) is bool or (queue in queues and isinstance(region.get('emergency_days'), dict)),
             "available": any(value != "UNKNOWN" for value in values.values()), "slots": values}
 
 

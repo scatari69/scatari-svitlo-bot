@@ -162,6 +162,7 @@ async def object_menu(message, pool, owner_id, location_id):
         ('⚙️ Налаштувати графік', f'ui:loc:{location_id}'),
         ('📡 Джерело і тригер', f'ui:objectsources:{location_id}'),
         ('🔔 Отримувачі', f'ui:objectrec:{location_id}'),
+        (f"{'✅' if location.get('emergency_notifications', True) else '⬜'} Екстрені відключення", f'ui:emergency:{location_id}'),
         ('✏️ Перейменувати', f'ui:renameloc:{location_id}'),
         ('🗑 Видалити об’єкт', f'ui:delete:{location_id}'),
         ('⬅️ Мої об’єкти', 'ui:locations')]))
@@ -931,6 +932,13 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
     elif action == 'object' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
         await state.clear()
         await object_menu(callback.message, pool, callback.from_user.id, int(parts[2]))
+    elif action == 'emergency' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
+        location_id = int(parts[2])
+        enabled = await db.toggle_emergency_notifications(pool, callback.from_user.id, location_id)
+        if enabled is None:
+            await callback.message.answer('Об’єкт не знайдено.')
+        else:
+            await object_menu(callback.message, pool, callback.from_user.id, location_id)
     elif action in ('delete', 'confirmdelete') and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
         location_id = int(parts[2])
         if any(os.environ.get(prefix + '_LOCATION_ID') == str(location_id) and os.environ.get(prefix + '_OWNER_ID') == str(callback.from_user.id) for prefix in ('HA', 'ZABBIX')):

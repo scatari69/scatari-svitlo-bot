@@ -283,6 +283,14 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await deliver_one(pool, bot))
             bot.send_message.assert_awaited_once()
             await db.set_address_source(pool, owner, location_id, encrypted)
+            self.assertFalse(await db.toggle_emergency_notifications(pool, owner, location_id))
+            with patch.object(dtek_address, 'lookup', AsyncMock(return_value={'kind': 'emergency', 'end': None})), \
+                    patch.object(dtek_address.asyncio, 'sleep', AsyncMock(side_effect=asyncio.CancelledError)):
+                with self.assertRaises(asyncio.CancelledError):
+                    await dtek_address.run(pool, None, cipher)
+            self.assertEqual(await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1', location_id), 1)
+            self.assertTrue(await db.toggle_emergency_notifications(pool, owner, location_id))
+            await db.set_address_source(pool, owner, location_id, encrypted)
             with patch.object(dtek_address, 'lookup', AsyncMock(return_value={'kind': 'emergency', 'end': None})), \
                     patch.object(dtek_address.asyncio, 'sleep', AsyncMock(side_effect=asyncio.CancelledError)):
                 with self.assertRaises(asyncio.CancelledError):
@@ -420,7 +428,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             row = await db.get_location(pool, 100001, location_id)
             self.assertEqual((row["name"], row["schedule_source"], row["region"], row["queue"]),
                              ("Нова назва", 1, "kyiv", "1.1"))
-            self.assertEqual(await pool.fetchval("SELECT count(*) FROM schema_migrations"), 18)
+            self.assertEqual(await pool.fetchval("SELECT count(*) FROM schema_migrations"), 19)
         finally:
             await pool.execute("DELETE FROM locations WHERE id=$1 AND owner_id=$2", location_id, 100001)
             await pool.close()
@@ -727,6 +735,102 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 await pool.execute('DELETE FROM locations WHERE id=$1 AND owner_id=$2', location_id, owner)
             await pool.execute('DELETE FROM users WHERE id=$1', owner)
             await pool.execute("UPDATE scheduler_state SET last_check=now() WHERE name='reports'")
+            await pool.close()
+
+    async def test_emergency_messages_are_separate_and_configurable(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+        from svitlo_bot.schedule_alerts import update_day
+        from svitlo_bot.notifications import deliver_one
+        from svitlo_bot.statistics import KYIV
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id = 100032, None
+        try:
+            await db.remember_user(pool, owner, 'emergency_test')
+            await db.set_approval(pool, owner, True)
+            location_id = await db.add_location(pool, owner, 'Дім')
+            await db.add_self_recipient(pool, owner, location_id)
+            await db.set_schedule(pool, owner, location_id, 1, 'kyiv', '1.1')
+            location = await pool.fetchrow('SELECT id,name,schedule_source,region,queue FROM locations WHERE id=$1', location_id)
+            now = datetime.now(timezone.utc)
+            day = now.astimezone(KYIV).date()
+            slots = {f'{h:02d}:{m:02d}': 'ON' for h in range(24) for m in (0, 30)}
+            normal = {'date': day.isoformat(), 'available': True, 'emergency': False, 'slots': slots}
+            await update_day(pool, location, day, normal, 'UNKNOWN', now, now)
+            await pool.execute('UPDATE recipients SET schedule_updates=false WHERE location_id=$1', location_id)
+            await update_day(pool, location, day, {**normal, 'emergency': True}, 'UNKNOWN', now, now)
+            await update_day(pool, location, day, {**normal, 'emergency': True}, 'UNKNOWN', now, now)
+            bot = AsyncMock()
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertIn('Запроваджено екстрені відключення', bot.send_message.await_args.args[1])
+            self.assertNotIn('ОНОВЛЕННЯ ГРАФІКА', bot.send_message.await_args.args[1])
+            self.assertFalse(await deliver_one(pool, bot))
+            await update_day(pool, location, day, {**normal, 'emergency_known': False}, 'UNKNOWN', now, now)
+            self.assertTrue(await pool.fetchval('SELECT emergency_state FROM locations WHERE id=$1', location_id))
+            self.assertFalse(await deliver_one(pool, bot))
+            missing = {**normal, 'emergency': True, 'available': False, 'slots': {key: 'UNKNOWN' for key in slots}}
+            await update_day(pool, location, day, missing, 'UNKNOWN', now, now)
+            await update_day(pool, location, day, normal, 'UNKNOWN', now, now)
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertIn('екстрені відключення скасовано', bot.send_message.await_args.args[1])
+            self.assertFalse(await deliver_one(pool, bot))
+            await pool.execute('UPDATE recipients SET schedule_updates=true WHERE location_id=$1', location_id)
+            self.assertFalse(await db.toggle_emergency_notifications(pool, owner, location_id))
+            await update_day(pool, location, day, {**normal, 'emergency': True}, 'UNKNOWN', now, now)
+            self.assertFalse(await deliver_one(pool, bot))
+            changed = {**normal, 'emergency': True, 'slots': {key: 'OFF' for key in slots}}
+            await update_day(pool, location, day, changed, 'UNKNOWN', now, now)
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertIn('ОНОВЛЕННЯ ГРАФІКА', bot.send_message.await_args.args[1])
+            self.assertFalse(await deliver_one(pool, bot))
+            self.assertIsNone(await db.toggle_emergency_notifications(pool, owner + 1, location_id))
+            self.assertTrue(await db.toggle_emergency_notifications(pool, owner, location_id))
+            await update_day(pool, location, day, {**changed, 'emergency': False}, 'UNKNOWN', now, now)
+            self.assertTrue(await deliver_one(pool, bot))
+            changed_again = {**normal, 'emergency': True, 'slots': slots}
+            await update_day(pool, location, day, changed_again, 'UNKNOWN', now, now)
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertIn('ОНОВЛЕННЯ ГРАФІКА', bot.send_message.await_args.args[1])
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertIn('Запроваджено екстрені відключення', bot.send_message.await_args.args[1])
+            self.assertFalse(await deliver_one(pool, bot))
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
+    async def test_emergency_state_survives_midnight_and_queued_alerts_are_cancelled(self):
+        from datetime import datetime, timedelta, timezone
+        from svitlo_bot.schedule_alerts import update_day
+        from svitlo_bot.statistics import KYIV
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id = 100033, None
+        try:
+            await db.remember_user(pool, owner, 'emergency_midnight')
+            await db.set_approval(pool, owner, True)
+            location_id = await db.add_location(pool, owner, 'Дім')
+            await db.add_self_recipient(pool, owner, location_id)
+            await db.set_schedule(pool, owner, location_id, 1, 'kyiv', '1.1')
+            location = await pool.fetchrow('SELECT id,name,schedule_source,region,queue FROM locations WHERE id=$1', location_id)
+            now = datetime.now(timezone.utc)
+            day = now.astimezone(KYIV).date()
+            result = {'date': day.isoformat(), 'available': True, 'emergency': True,
+                      'slots': {f'{h:02d}:{m:02d}': 'ON' for h in range(24) for m in (0, 30)}}
+            await update_day(pool, location, day, result, 'UNKNOWN', now, now)
+            self.assertEqual(await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1 AND emergency_alert', location_id), 1)
+            tomorrow = day + timedelta(days=1)
+            next_time = now + timedelta(days=1)
+            await update_day(pool, location, tomorrow, {**result, 'date': tomorrow.isoformat()}, 'UNKNOWN', next_time, next_time)
+            self.assertEqual(await pool.fetchval('SELECT count(*) FROM notification_queue WHERE location_id=$1 AND emergency_alert', location_id), 1)
+            self.assertFalse(await db.toggle_emergency_notifications(pool, owner, location_id))
+            self.assertTrue(await pool.fetchval('SELECT abandoned FROM notification_queue WHERE location_id=$1 AND emergency_alert', location_id))
+            self.assertTrue(await db.toggle_emergency_notifications(pool, owner, location_id))
+            self.assertTrue(await pool.fetchval('SELECT abandoned FROM notification_queue WHERE location_id=$1 AND emergency_alert', location_id))
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
             await pool.close()
 
     async def test_schedule_changes_cancel_outdated_warnings(self):

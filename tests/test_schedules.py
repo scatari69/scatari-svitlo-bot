@@ -65,6 +65,13 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
         data = {'regions': [{'cpu': 'x', 'schedule': {'1': {'2026-11-07': {'00:00': True, '00:30': '2', '01:00': []}}}}]}
         result = schedule_for(data, 'x', '1', date(2026, 11, 7))
         self.assertFalse(result['available'])
+        self.assertFalse(result['emergency_known'])
+        data['regions'][0]['emergency'] = False
+        self.assertTrue(schedule_for(data, 'x', '1', date(2026, 11, 7))['emergency_known'])
+        data['regions'][0].pop('emergency')
+        data['regions'][0]['emergency_days'] = {}
+        self.assertTrue(schedule_for(data, 'x', '1', date(2026, 11, 7))['emergency_known'])
+        self.assertFalse(schedule_for(data, 'x', 'missing', date(2026, 11, 7))['emergency_known'])
 
     def test_alerts_energy_dates_status_and_half_hours(self):
         row = {'initiator': 'operator', 'queue': '1.1', 'today_date': '2026-11-07',

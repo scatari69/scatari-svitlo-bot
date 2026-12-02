@@ -77,3 +77,7 @@ class ScheduleAlertTests(unittest.TestCase):
         self.assertTrue(important_change(old, new))
         new['slots']['13:00'] = 'OFF'
         self.assertTrue(important_change(old, new))
+
+    def test_emergency_flag_alone_is_not_a_schedule_change(self):
+        old = {'available': True, 'emergency': False, 'slots': {'00:00': 'ON'}}
+        self.assertFalse(important_change(old, {**old, 'emergency': True}))

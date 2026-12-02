@@ -108,15 +108,17 @@ async def run(pool, session, cipher):
                     updated = await conn.fetchval("""UPDATE address_sources SET state=$3,checked_at=now(),next_check=now()+interval '30 minutes'
                         WHERE location_id=$1 AND revision=$2 RETURNING true""", row['location_id'], row['revision'], state)
                     if updated and state != row['state'] and (row['state'] is not None or result['kind'] == 'emergency'):
+                        previous = json.loads(row['state']) if row['state'] else {}
+                        emergency = result['kind'] == 'emergency' or previous.get('kind') == 'emergency'
                         await conn.execute("""UPDATE notification_queue SET abandoned=true
                             WHERE location_id=$1 AND address_revision IS NOT NULL AND NOT delivered AND NOT abandoned""", row['location_id'])
-                        await conn.execute("""INSERT INTO notification_queue(location_id,event_key,chat_id,text,actual_generation,address_revision)
-                            SELECT l.id,$2,r.chat_id,$3,r.schedule_generation,$4 FROM locations l
+                        await conn.execute("""INSERT INTO notification_queue(location_id,event_key,chat_id,text,actual_generation,address_revision,emergency_alert)
+                            SELECT l.id,$2,r.chat_id,$3,r.schedule_generation,$4,$5 FROM locations l
                             JOIN recipients r ON r.location_id=l.id LEFT JOIN users u ON u.id=r.chat_id
                             LEFT JOIN users owner ON owner.id=l.owner_id
-                            WHERE l.id=$1 AND r.schedule_updates AND (l.owner_id=174100936 OR owner.approved=true)
+                            WHERE l.id=$1 AND (CASE WHEN $5 THEN l.emergency_notifications ELSE r.schedule_updates END) AND (l.owner_id=174100936 OR owner.approved=true)
                               AND (r.chat_id<0 OR r.chat_id=174100936 OR u.approved=true)""",
-                            row['location_id'], 'dtek:' + str(uuid4()), notification(row['location_id'], result), row['revision'])
+                            row['location_id'], 'dtek:' + str(uuid4()), notification(row['location_id'], result), row['revision'], emergency)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, InvalidToken):
             logging.warning('Адресне джерело ДТЕК для об’єкта %s недоступне', row['location_id'])
             await pool.execute("UPDATE address_sources SET next_check=now()+interval '30 minutes' WHERE location_id=$1 AND revision=$2", row['location_id'], row['revision'])

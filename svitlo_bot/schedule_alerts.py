@@ -36,7 +36,7 @@ def transitions(day, result, previous_state):
 
 
 def important_change(old, new):
-    if old['available'] != new['available'] or old['emergency'] != new['emergency']:
+    if old['available'] != new['available']:
         return True
     return old['slots'] != new['slots']
 
@@ -109,26 +109,43 @@ async def update_days(pool, location, days, fetched_at, now, checked_at=None):
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute('SELECT pg_advisory_xact_lock($1)', location['id'])
-            current = await conn.fetchrow('SELECT schedule_source, region, queue FROM locations WHERE id=$1', location['id'])
+            current = await conn.fetchrow('SELECT schedule_source, region, queue, emergency_state FROM locations WHERE id=$1', location['id'])
             if not current or (current['schedule_source'], current['region'], current['queue']) != (location['schedule_source'], location['region'], location['queue']):
                 return
             updates = []
             revisions = {}
+            today = now.astimezone(KYIV).date()
+            results = {day: result for day, result, _ in days}
             for day, result, previous_state in days:
+                if day == today and result.get('emergency_known') is False and current['emergency_state'] is True:
+                    result = {**result, 'emergency': True}
+                    results[day] = result
                 revision, notify = await _update_day(conn, location, day, result, previous_state, fetched_at, now, checked_at)
                 revisions[day] = revision
                 if notify:
                     updates.append((day, revision))
             if updates:
                 await conn.execute("""UPDATE notification_queue SET abandoned=true
-                    WHERE location_id=$1 AND schedule_day IS NOT NULL AND schedule_deadline IS NULL
+                    WHERE location_id=$1 AND schedule_day IS NOT NULL AND schedule_deadline IS NULL AND NOT emergency_alert
                       AND NOT delivered AND NOT abandoned""", location['id'])
-                today = now.astimezone(KYIV).date()
-                results = {day: result for day, result, _ in days}
                 anchor = today if today in revisions else updates[0][0]
                 event_day, event_revision = updates[-1]
                 text = format_schedule_update(location['name'], today, results)
                 await queue_for_recipients(conn, location, anchor, revisions[anchor], f'change:{event_day}:{event_revision}', text, now, None)
+            if today in results and results[today].get('emergency_known', True):
+                emergency = results[today]['emergency']
+                if current['emergency_state'] != emergency:
+                    await conn.execute('UPDATE locations SET emergency_state=$2 WHERE id=$1', location['id'], emergency)
+                    if not updates:
+                        await conn.execute('''UPDATE notification_queue SET text=$3 WHERE location_id=$1 AND schedule_day=$2
+                            AND schedule_deadline IS NULL AND NOT emergency_alert AND NOT delivered AND NOT abandoned''',
+                            location['id'], today, format_schedule_update(location['name'], today, results))
+                    if current['emergency_state'] is not None or emergency:
+                        await conn.execute('''UPDATE notification_queue SET abandoned=true WHERE location_id=$1
+                            AND emergency_alert AND schedule_day IS NOT NULL AND NOT delivered AND NOT abandoned''', location['id'])
+                        text = ('⚠️ Запроваджено екстрені відключення. Опублікований графік може не діяти.' if emergency
+                                else '✅ За даними джерела екстрені відключення скасовано.') + f"\n📍 {location['name']}"
+                        await queue_for_recipients(conn, location, today, revisions[today], f'emergency:{revisions[today]}', text, now, None, emergency=True)
 
 
 async def _update_day(conn, location, day, result, previous_state, fetched_at, now, checked_at):
@@ -136,6 +153,7 @@ async def _update_day(conn, location, day, result, previous_state, fetched_at, n
     encoded = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
     old = await conn.fetchrow('SELECT * FROM schedule_versions WHERE location_id=$1 AND day=$2 FOR UPDATE', location['id'], day)
+    plan = await conn.fetchrow('SELECT source,region,queue,content FROM daily_plans WHERE location_id=$1 AND day=$2', location['id'], day)
     changed = not old or old['fingerprint'] != fingerprint or (old['source'], old['region'], old['queue']) != (location['schedule_source'], location['region'], location['queue'])
     revision = (old['revision'] + 1 if old else 1) if changed else old['revision']
     await conn.execute("""
@@ -154,13 +172,23 @@ async def _update_day(conn, location, day, result, previous_state, fetched_at, n
             location['region'], location['queue'], encoded, checked_at or now, fetched_at)
     notify = False
     if changed:
+        await conn.execute('''UPDATE notification_queue SET schedule_revision=$3 WHERE location_id=$1 AND schedule_day=$2
+            AND emergency_alert AND NOT delivered AND NOT abandoned''', location['id'], day, revision)
         await conn.execute("""UPDATE notification_queue SET abandoned=true
             WHERE location_id=$1 AND schedule_day=$2 AND schedule_deadline IS NOT NULL
               AND NOT delivered AND NOT abandoned""", location['id'], day)
         old_content = json.loads(old['content']) if old and isinstance(old['content'], str) else old['content'] if old else None
+        if old_content and (old_content['schedule']['emergency'] or result['emergency']):
+            saved = None
+            if plan and (plan['source'], plan['region'], plan['queue']) == (location['schedule_source'], location['region'], location['queue']):
+                saved = json.loads(plan['content']) if isinstance(plan['content'], str) else plan['content']
+            baseline = saved['schedule'] if saved else None
+            schedule_changed = bool(result['available'] and (not baseline or important_change(baseline, result)))
+        else:
+            schedule_changed = bool(old_content and important_change(old_content['schedule'], result))
         publish = (day > now.astimezone(KYIV).date() and result['available'] and not result['emergency']
-                   and (not old_content or not old_content['schedule']['available']))
-        notify = bool(publish or (old_content and important_change(old_content['schedule'], result)))
+                   and not old_content)
+        notify = bool(publish or schedule_changed)
         if not notify:
             await conn.execute("""UPDATE notification_queue SET schedule_revision=$3
                 WHERE location_id=$1 AND schedule_day=$2 AND schedule_deadline IS NULL
@@ -173,20 +201,20 @@ async def _update_day(conn, location, day, result, previous_state, fetched_at, n
     return revision, notify
 
 
-async def queue_for_recipients(conn, location, day, revision, suffix, text, due, deadline):
+async def queue_for_recipients(conn, location, day, revision, suffix, text, due, deadline, emergency=False):
     event_key = f"schedule:{day.isoformat()}:{suffix}"
     await conn.execute("""
-        INSERT INTO notification_queue(location_id,event_key,chat_id,text,next_attempt,schedule_day,schedule_revision,schedule_deadline,schedule_recipient_generation)
+        INSERT INTO notification_queue(location_id,event_key,chat_id,text,next_attempt,schedule_day,schedule_revision,schedule_deadline,schedule_recipient_generation,emergency_alert)
         SELECT l.id,$2 || CASE WHEN $7::timestamptz IS NULL THEN '' ELSE ':g' || r.schedule_generation END,r.chat_id,$3,
             CASE WHEN $7::timestamptz IS NULL THEN $4 ELSE GREATEST($4,$7-r.warning_minutes*interval '1 minute') END,
-            $5,$6,$7,CASE WHEN $7::timestamptz IS NULL THEN NULL ELSE r.schedule_generation END FROM locations l
+            $5,$6,$7,CASE WHEN $7::timestamptz IS NULL THEN NULL ELSE r.schedule_generation END,$8 FROM locations l
         JOIN recipients r ON r.location_id=l.id
         LEFT JOIN users u ON u.id=r.chat_id LEFT JOIN users owner ON owner.id=l.owner_id
         WHERE l.id=$1 AND (l.owner_id=174100936 OR owner.approved=true)
           AND (r.chat_id<0 OR r.chat_id=174100936 OR u.approved=true)
-          AND CASE WHEN $7::timestamptz IS NULL THEN r.schedule_updates ELSE r.schedule_warnings END
+          AND CASE WHEN $8 THEN l.emergency_notifications WHEN $7::timestamptz IS NULL THEN r.schedule_updates ELSE r.schedule_warnings END
         ON CONFLICT DO NOTHING
-    """, location['id'], event_key, text, due, day, revision, deadline)
+    """, location['id'], event_key, text, due, day, revision, deadline, emergency)
 
 
 async def refresh(pool, cache, now=None):
