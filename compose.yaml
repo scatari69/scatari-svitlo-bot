@@ -23,6 +23,8 @@ services:
       DATABASE_URL: postgresql://svitlo:${POSTGRES_PASSWORD}@db:5432/svitlo
       HEALTHCHECK_PATH: /tmp/svitlo-health
       ZABBIX_WEBHOOK_BIND: 0.0.0.0
+    sysctls:
+      net.ipv4.ping_group_range: "0 2147483647"
     ports:
       - "127.0.0.1:${ZABBIX_WEBHOOK_PORT:-8081}:${ZABBIX_WEBHOOK_PORT:-8081}"
     depends_on:
