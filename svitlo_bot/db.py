@@ -228,6 +228,16 @@ async def connect(dsn: str) -> asyncpg.Pool:
                             ADD COLUMN emergency_state boolean;
                         ALTER TABLE notification_queue ADD COLUMN emergency_alert boolean NOT NULL DEFAULT false;""")
                     await conn.execute("INSERT INTO schema_migrations(version) VALUES (19)")
+                if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 20)"):
+                    await conn.execute("""
+                        ALTER TABLE observations DROP CONSTRAINT observations_source_check;
+                        ALTER TABLE observations ADD CONSTRAINT observations_source_check
+                            CHECK (source IN ('zabbix', 'homeassistant', 'snmp', 'ping'));
+                        ALTER TABLE monitoring_sources DROP CONSTRAINT monitoring_sources_kind_check;
+                        ALTER TABLE monitoring_sources ADD CONSTRAINT monitoring_sources_kind_check
+                            CHECK (kind IN ('zabbix', 'homeassistant', 'snmp', 'ping'));
+                    """)
+                    await conn.execute("INSERT INTO schema_migrations(version) VALUES (20)")
     except BaseException:
         await pool.close()
         raise
@@ -553,6 +563,10 @@ async def active_monitoring_sources(pool):
 
 async def monitoring_sources_exist(pool):
     return await pool.fetchval("SELECT EXISTS(SELECT 1 FROM monitoring_sources)")
+
+
+async def encrypted_monitoring_sources_exist(pool):
+    return await pool.fetchval("SELECT EXISTS(SELECT 1 FROM monitoring_sources WHERE kind <> 'ping')")
 
 
 async def monitoring_source_status(pool, owner_id, location_id):

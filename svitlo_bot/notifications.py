@@ -11,6 +11,15 @@ from .monitoring import power_intervals
 from .statistics import calculate
 
 
+def warning_target_state(event_key):
+    if ':warning:' not in event_key:
+        return None
+    parts = event_key.rsplit(':', 2)
+    if len(parts) == 3 and parts[1] in ('ON', 'OFF') and parts[2].startswith('g') and parts[2][1:].isdigit():
+        return parts[1]
+    return None
+
+
 async def deliver_one(pool, bot):
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -28,12 +37,18 @@ async def deliver_one(pool, bot):
                        (r.chat_id IS NOT NULL AND (q.chat_id < 0 OR q.chat_id=174100936 OR u.approved=true)) AS allowed,
                        (r.actual_enabled AND r.actual_generation=q.actual_generation) AS actual_allowed,
                        (l.owner_id=174100936 OR owner.approved=true) AS owner_allowed,
+                       CASE WHEN o.valid_until > now() AND o.state IN ('ON', 'OFF') THEN o.state END AS actual_state,
                        CASE q.report_kind WHEN 'day' THEN r.daily_since WHEN 'week' THEN r.weekly_since WHEN 'month' THEN r.monthly_since WHEN 'year' THEN r.yearly_since END AS report_since
                 FROM notification_queue q JOIN locations l ON l.id=q.location_id
                 LEFT JOIN schedule_versions s ON s.location_id=q.location_id AND s.day=q.schedule_day
                 LEFT JOIN address_sources a ON a.location_id=q.location_id
                 LEFT JOIN recipients r ON r.location_id=q.location_id AND r.chat_id=q.chat_id
                 LEFT JOIN users u ON u.id=q.chat_id LEFT JOIN users owner ON owner.id=l.owner_id
+                LEFT JOIN LATERAL (
+                    SELECT state, valid_until FROM observations
+                    WHERE location_id=q.location_id
+                    ORDER BY observed_at DESC LIMIT 1
+                ) o ON true
                 WHERE NOT q.delivered AND NOT q.abandoned AND q.next_attempt <= now()
                 ORDER BY q.id FOR UPDATE OF q SKIP LOCKED LIMIT 1
             """)
@@ -59,12 +74,12 @@ async def deliver_one(pool, bot):
             image = row['image']
             if row['schedule_deadline'] and ':warning:' in row['event_key']:
                 now = datetime.now(timezone.utc)
-                if row['schedule_deadline'] <= now:
+                target_state = warning_target_state(row['event_key'])
+                if row['schedule_deadline'] <= now or (target_state and row['actual_state'] == target_state):
                     await conn.execute('UPDATE notification_queue SET abandoned=true WHERE id=$1', row['id'])
                     return True
-                parts = row['event_key'].rsplit(':', 2)
-                if len(parts) == 3 and parts[1] in ('ON', 'OFF') and parts[2].startswith('g') and parts[2][1:].isdigit():
-                    text = schedule_alerts.warning_message(row['name'], parts[1], row['schedule_deadline'], now)
+                if target_state:
+                    text = schedule_alerts.warning_message(row['name'], target_state, row['schedule_deadline'], now)
             if row['report_kind'] and image is None:
                 start, end, boundaries, labels = reports.period(row['report_kind'], row['report_due'], previous=True)
                 # The connection is already holding the job lock, so use it for the consistent read.

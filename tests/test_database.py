@@ -1005,3 +1005,95 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
             await pool.execute('DELETE FROM users WHERE id=$1', owner)
             await pool.close()
+
+    async def test_schedule_warnings_cancelled_symmetrically_by_fresh_observations(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+        from svitlo_bot.notifications import deliver_one
+        from svitlo_bot.schedule_alerts import update_day
+        from svitlo_bot.statistics import KYIV
+
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id = 100034, None
+        try:
+            await db.remember_user(pool, owner, 'warning_filter')
+            await db.set_approval(pool, owner, True)
+            location_id = await db.add_location(pool, owner, 'Дім')
+            await db.add_self_recipient(pool, owner, location_id)
+            await db.set_schedule(pool, owner, location_id, 1, 'kyiv', '1.1')
+            location = await pool.fetchrow('SELECT id,name,schedule_source,region,queue FROM locations WHERE id=$1', location_id)
+            now = datetime.now(timezone.utc)
+            day = now.astimezone(KYIV).date() + timedelta(days=1)
+            slots = {f'{h:02d}:{m:02d}': ('OFF' if 10 <= h < 14 else 'ON') for h in range(24) for m in (0, 30)}
+            schedule = {'date': day.isoformat(), 'available': True, 'emergency': False, 'slots': slots}
+            await update_day(pool, location, day, schedule, 'ON', now, now)
+            rows = await pool.fetch("""SELECT id,event_key FROM notification_queue
+                WHERE location_id=$1 AND schedule_deadline IS NOT NULL ORDER BY schedule_deadline""", location_id)
+            self.assertEqual(len(rows), 2)
+            off_id = next(r['id'] for r in rows if ':OFF:' in r['event_key'])
+            on_id = next(r['id'] for r in rows if ':ON:' in r['event_key'])
+            await pool.execute('UPDATE notification_queue SET abandoned=true WHERE location_id=$1 AND schedule_deadline IS NULL', location_id)
+            bot = AsyncMock()
+            # Fresh ON observation: restoration warning (ON) is abandoned, outage warning (OFF) is sent.
+            await db.record_observation(pool, owner, location_id, 'ping-on', 'ping', '8.8.8.8:up', 'ON', now, now + timedelta(minutes=2))
+            await pool.execute('UPDATE notification_queue SET next_attempt=now() WHERE id=$1', on_id)
+            self.assertTrue(await deliver_one(pool, bot))
+            bot.send_message.assert_not_awaited()
+            self.assertTrue(await pool.fetchval('SELECT abandoned FROM notification_queue WHERE id=$1', on_id))
+            await pool.execute('UPDATE notification_queue SET next_attempt=now() WHERE id=$1', off_id)
+            self.assertTrue(await deliver_one(pool, bot))
+            bot.send_message.assert_awaited_once()
+            self.assertIn('відключення', bot.send_message.await_args.args[1])
+            # Re-queue OFF warning with fresh OFF observation -> abandoned.
+            await pool.execute('UPDATE notification_queue SET delivered=false, abandoned=false, next_attempt=now() WHERE id=$1', off_id)
+            await db.record_observation(pool, owner, location_id, 'ping-off', 'ping', '8.8.8.8:down', 'OFF', now + timedelta(seconds=1), now + timedelta(minutes=2))
+            await pool.execute("UPDATE notification_queue SET abandoned=true WHERE location_id=$1 AND event_key='ping-off'", location_id)
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertEqual(bot.send_message.await_count, 1)
+            self.assertTrue(await pool.fetchval('SELECT abandoned FROM notification_queue WHERE id=$1', off_id))
+            # Expired observation -> warning is delivered.
+            await pool.execute('UPDATE notification_queue SET delivered=false, abandoned=false, next_attempt=now() WHERE id=$1', off_id)
+            await db.record_observation(pool, owner, location_id, 'ping-stale', 'ping', '8.8.8.8:down', 'OFF', now - timedelta(minutes=5), now - timedelta(minutes=1))
+            await pool.execute("UPDATE observations SET valid_until=now()-interval '1 second' WHERE location_id=$1", location_id)
+            self.assertTrue(await deliver_one(pool, bot))
+            self.assertEqual(bot.send_message.await_count, 2)
+        finally:
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()
+
+    async def test_ping_source_runs_without_encryption_key(self):
+        import asyncio
+        from unittest.mock import patch
+        from svitlo_bot import source_manager
+
+        pool = await db.connect(os.environ['TEST_DATABASE_URL'])
+        owner, location_id, manager = 100035, None, None
+        started = []
+
+        async def fake_ping_worker(_pool, owner_id, loc_id, host, allowed_private):
+            started.append((owner_id, loc_id, host, tuple(allowed_private)))
+            await asyncio.Event().wait()
+
+        try:
+            await db.remember_user(pool, owner, 'ping_owner')
+            await db.set_approval(pool, owner, True)
+            location_id = await db.add_location(pool, owner, 'Роутер')
+            self.assertTrue(await db.set_monitoring_source(pool, owner, location_id, 'ping', {'host': 'router.example'}, b''))
+            self.assertFalse(await db.encrypted_monitoring_sources_exist(pool))
+            with patch('svitlo_bot.source_manager.ping_worker.run', fake_ping_worker):
+                manager = asyncio.create_task(source_manager.run(pool, None, None, [], interval=.01, ping_allowed=('router.example',)))
+                for _ in range(200):
+                    if started:
+                        break
+                    await asyncio.sleep(.01)
+            self.assertEqual(started, [(owner, location_id, 'router.example', ('router.example',))])
+        finally:
+            if manager is not None:
+                manager.cancel()
+                await asyncio.gather(manager, return_exceptions=True)
+            if location_id is not None:
+                await pool.execute('DELETE FROM locations WHERE id=$1', location_id)
+            await pool.execute('DELETE FROM users WHERE id=$1', owner)
+            await pool.close()

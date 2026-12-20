@@ -20,7 +20,7 @@ from cryptography.fernet import InvalidToken
 from types import SimpleNamespace
 from uuid import uuid4
 
-from . import db, diagnostics, dtek_address, ha_worker, health, notifications, power_alerts, reports, report_scheduler, schedule_alerts, snmp, source_manager, zabbix_webhook, zabbix_worker
+from . import db, diagnostics, dtek_address, ha_worker, health, notifications, ping, power_alerts, reports, report_scheduler, schedule_alerts, snmp, source_manager, zabbix_webhook, zabbix_worker
 from .monitoring import power_intervals
 from .statistics import Interval, calculate
 from .schedules import SOURCE_NAMES, URLS, ScheduleCache, region_for, schedule_for, schedule_url
@@ -105,6 +105,7 @@ class Form(StatesGroup):
     snmp_user = State()
     snmp_auth = State()
     snmp_privacy = State()
+    ping_host = State()
     statistics_date = State()
     object_limit = State()
     add_user = State()
@@ -648,6 +649,66 @@ async def snmp_buttons(callback: CallbackQuery, state: FSMContext, pool, source_
         await callback.message.answer("✅ SNMP збережено. Переконайтеся, що стан порту відповідає наявності електропостачання." if saved else "Об’єкт не знайдено.")
 
 
+@router.message(Form.ping_host, F.chat.type == ChatType.PRIVATE, F.text)
+async def receive_ping_host(message: Message, state: FSMContext, pool, allowed_ping):
+    raw = (message.text or '').strip()
+    if raw.casefold() in ('скасувати', '/cancel'):
+        await state.clear()
+        await message.answer("Скасовано.")
+        return
+    context = await state.get_data()
+    location_id = context.get('location_id', 0)
+    if not await db.get_location(pool, message.from_user.id, location_id):
+        await state.clear()
+        await message.answer("Об’єкт не знайдено. Почніть налаштування знову.")
+        return
+    if ((os.environ.get('HA_LOCATION_ID') == str(location_id) and os.environ.get('HA_OWNER_ID') == str(message.from_user.id))
+            or (os.environ.get('ZABBIX_LOCATION_ID') == str(location_id) and os.environ.get('ZABBIX_OWNER_ID') == str(message.from_user.id))):
+        await state.clear()
+        await message.answer("Цей об’єкт вже налаштовано через змінні сервера. Спочатку приберіть старі налаштування.")
+        return
+    try:
+        host = ping.normalize_host(raw)
+        await asyncio.wait_for(ping.resolve_target(host, allowed_ping), 10)
+    except (OSError, asyncio.TimeoutError, ValueError):
+        await message.answer("Адреса недоступна або заборонена. Приватні адреси дозволяє адміністратор.")
+        return
+    saved = await db.set_monitoring_source(pool, message.from_user.id, location_id, 'ping', {'host': host}, b'')
+    await state.clear()
+    if not saved:
+        await message.answer("Об’єкт не знайдено.")
+        return
+    try:
+        probe = await asyncio.wait_for(ping.sample(host, allowed_ping, attempts=1, timeout=2), 10)
+    except (OSError, asyncio.TimeoutError, ValueError):
+        probe = None
+    if probe and probe['state'] == 'ON':
+        await message.answer("✅ Ping збережено. Пристрій зараз відповідає; моніторинг запуститься автоматично.")
+    elif probe and probe['state'] == 'OFF':
+        await message.answer("✅ Ping збережено. Пристрій зараз не відповідає (світла немає або ICMP заблоковано); моніторинг запуститься автоматично.")
+    else:
+        await message.answer("✅ Ping збережено. Не вдалося виконати пробний ping; моніторинг запуститься автоматично.")
+
+
+@router.callback_query(F.data.startswith('pg:'))
+async def ping_buttons(callback: CallbackQuery, state: FSMContext, pool):
+    await callback.answer()
+    parts = callback.data.split(':')
+    action = parts[1]
+    if action == 'start':
+        await state.clear()
+        rows = await db.list_locations(pool, callback.from_user.id)
+        await callback.message.answer("Оберіть об’єкт для Ping:" if rows else "Спочатку додайте об’єкт.",
+            reply_markup=buttons([(row['name'], f"pg:loc:{row['id']}") for row in rows] + [("⬅️ Мої об’єкти", "ui:locations")]))
+    elif action == 'loc' and len(parts) == 3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
+        if not await db.get_location(pool, callback.from_user.id, int(parts[2])):
+            await callback.message.answer("Об’єкт не знайдено.")
+            return
+        await state.update_data(location_id=int(parts[2]))
+        await state.set_state(Form.ping_host)
+        await callback.message.answer("Введіть IP-адресу або домен для перевірки через ICMP ping (або «Скасувати»). Приватні адреси дозволяє адміністратор.")
+
+
 @router.message(Form.zabbix_host_search, F.chat.type == ChatType.PRIVATE, F.text)
 async def receive_zabbix_host_search(message: Message, state: FSMContext, source_cipher, source_session, allowed_zabbix):
     query = message.text.strip()
@@ -990,7 +1051,8 @@ async def user_buttons(callback: CallbackQuery, state: FSMContext, pool, schedul
         items = [
             ('📡 Zabbix: хост і тригер або елемент', f'zb:loc:{location_id}'),
             ('🏠 Home Assistant: сутність', f'ha:loc:{location_id}'),
-            ('🔌 SNMP: порт', f'sn:loc:{location_id}')]
+            ('🔌 SNMP: порт', f'sn:loc:{location_id}'),
+            ('📶 Ping: IP або домен', f'pg:loc:{location_id}')]
         if source:
             items.append(('▶️ Відновити моніторинг', f'zb:resume:{location_id}') if source['paused'] else ('⏸ Призупинити моніторинг', f'zb:stop:{location_id}'))
             items.append(('🗑 Видалити дані моніторингу', f'zb:delete:{location_id}'))
@@ -1745,6 +1807,9 @@ async def main() -> None:
         allowed_snmp = list(dict.fromkeys(snmp.normalize_host(host) for host in os.environ.get('SNMP_ALLOWED_PRIVATE_HOSTS', '').split(',') if host.strip()))
         if len(allowed_snmp) > 99:
             raise ValueError('Забагато адрес SNMP')
+        allowed_ping = list(dict.fromkeys(ping.normalize_host(host) for host in os.environ.get('PING_ALLOWED_PRIVATE_HOSTS', '').split(',') if host.strip()))
+        if len(allowed_ping) > 99:
+            raise ValueError('Забагато адрес Ping')
     except ValueError as exc:
         raise SystemExit("Невірні параметри захищеного зберігання або адрес Zabbix.") from exc
     pool = await db.connect(dsn)
@@ -1756,7 +1821,7 @@ async def main() -> None:
             dispatcher = Dispatcher()
             dispatcher.include_router(router)
             sources = await db.active_monitoring_sources(pool)
-            if source_cipher is None and (await db.monitoring_sources_exist(pool) or await pool.fetchval('SELECT EXISTS(SELECT 1 FROM address_sources)')):
+            if source_cipher is None and (await db.encrypted_monitoring_sources_exist(pool) or await pool.fetchval('SELECT EXISTS(SELECT 1 FROM address_sources)')):
                 raise SystemExit("Для збережених джерел потрібен SOURCE_ENCRYPTION_KEY.")
             legacy_location = int(config['HA_LOCATION_ID']) if all(config.values()) else int(z_config['ZABBIX_LOCATION_ID']) if all(z_config.values()) else None
             if any(row['location_id'] == legacy_location for row in sources):
@@ -1782,7 +1847,7 @@ async def main() -> None:
             schedule_cache = ScheduleCache(session)
             schedule_worker = asyncio.create_task(schedule_alerts.run(pool, schedule_cache))
             address_worker = asyncio.create_task(dtek_address.run(pool, session, source_cipher)) if source_cipher else None
-            manager = asyncio.create_task(source_manager.run(pool, source_session, source_cipher, allowed_zabbix, ha_session=ha_session, ha_allowed=allowed_ha, snmp_allowed=allowed_snmp, zabbix_wakes=zabbix_wakes)) if source_cipher else None
+            manager = asyncio.create_task(source_manager.run(pool, source_session, source_cipher, allowed_zabbix, ha_session=ha_session, ha_allowed=allowed_ha, snmp_allowed=allowed_snmp, zabbix_wakes=zabbix_wakes, ping_allowed=allowed_ping))
             webhook_runner = None
             polling = None
             health_path = os.environ.get('HEALTHCHECK_PATH', '').strip()
@@ -1795,7 +1860,7 @@ async def main() -> None:
                     await web.TCPSite(webhook_runner, os.environ.get('ZABBIX_WEBHOOK_BIND', '127.0.0.1'), int(webhook_port)).start()
                 polling = asyncio.create_task(dispatcher.start_polling(bot, pool=pool, schedules=schedule_cache,
                     source_cipher=source_cipher, allowed_zabbix=allowed_zabbix, source_session=source_session,
-                    allowed_ha=allowed_ha, ha_session=ha_session, allowed_snmp=allowed_snmp))
+                    allowed_ha=allowed_ha, ha_session=ha_session, allowed_snmp=allowed_snmp, allowed_ping=allowed_ping))
                 supervised = {task for task in (polling, sender, scheduler, schedule_worker, address_worker, worker, manager, heartbeat) if task}
                 done, _ = await asyncio.wait(supervised, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
